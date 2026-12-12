@@ -4,16 +4,21 @@ Multi-Agent Pursuit-Evasion Visualization
 Real-time visualization and trajectory plotting for trained agents.
 """
 
+import argparse
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
 import numpy as np
 import matplotlib.pyplot as plt
-import matplotlib.patches as patches
 from matplotlib.animation import FuncAnimation
 from matplotlib.collections import LineCollection
-import argparse
-from pathlib import Path
-from typing import Optional, List, Dict, Tuple
-from dataclasses import dataclass
 from stable_baselines3 import PPO
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from src.multi_config import get_default_multi_config, MultiAgentConfig
 from src.multi_environment import MultiAgentPursuitEnv
@@ -39,7 +44,6 @@ class MultiAgentVisualizer:
     PURSUER_COLORS = ['#e41a1c', '#ff7f00', '#984ea3', '#a65628']  # Reds/oranges
     EVADER_COLORS = ['#377eb8', '#4daf4a', '#00ced1']  # Blues/greens
     STATION_COLOR = '#666666'
-    ARENA_COLOR = '#f0f0f0'
     
     # State colors for pursuers
     STATE_COLORS = {

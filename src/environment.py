@@ -11,7 +11,7 @@ from typing import Dict, Any, Tuple, Optional
 import gymnasium as gym
 from gymnasium import spaces
 
-from .config import Config, EnvironmentConfig, RewardConfig, CurriculumConfig
+from .config import Config
 from .agents import Pursuer, Evader
 from .rewards import RewardCalculator, StepInfo
 from .geometry import random_point_in_circle, unit_vector

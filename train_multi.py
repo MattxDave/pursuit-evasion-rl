@@ -9,32 +9,60 @@ Supports:
 - Alternating training (self-play)
 """
 
-import os
 import argparse
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
 from stable_baselines3.common.callbacks import (
+    BaseCallback,
     EvalCallback,
     CheckpointCallback,
     CallbackList,
 )
 from stable_baselines3.common.monitor import Monitor
 
-from src.multi_config import MultiAgentConfig, get_default_multi_config
+from src.multi_config import (
+    MultiAgentConfig,
+    get_default_multi_config,
+    get_quick_pursuer_training_config,
+)
 from src.multi_environment import (
-    MultiAgentPursuitEnv,
     PursuerTrainingEnv,
     EvaderTrainingEnv,
 )
 
 console = Console()
+
+
+class ThroughputCallback(BaseCallback):
+    """Print environment steps/s after each rollout so runs can be compared to the benchmark."""
+    
+    def __init__(self, verbose: int = 0):
+        super().__init__(verbose)
+        self._t0 = None
+        self._steps0 = 0
+    
+    def _on_training_start(self) -> None:
+        import time
+        self._t0 = time.perf_counter()
+        self._steps0 = self.num_timesteps
+    
+    def _on_step(self) -> bool:
+        return True
+    
+    def _on_rollout_end(self) -> None:
+        import time
+        elapsed = time.perf_counter() - self._t0
+        done = self.num_timesteps - self._steps0
+        if elapsed > 0:
+            fps = done / elapsed
+            self.logger.record("time/env_steps_per_s", fps)
+            console.print(f"[dim]{self.num_timesteps:,} steps | {fps:,.0f} steps/s | {elapsed/60:.1f} min elapsed[/dim]")
 
 
 def make_pursuer_env(config: MultiAgentConfig, seed: int = 0):
@@ -70,6 +98,8 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
     console.print(f"[bold cyan]{'='*60}[/bold cyan]")
     console.print(f"Timesteps: {args.timesteps:,}")
     console.print(f"Environments: {args.n_envs}")
+    console.print(f"Decision mode: {config.pursuer.decision_mode}")
+    console.print(f"Device: {args.device}")
     console.print(f"Stations: {config.station.num_stations}")
     console.print(f"Pursuers: {config.station.num_stations * config.station.pursuers_per_station}")
     console.print(f"Evaders: {config.evader.num_evaders}")
@@ -109,6 +139,7 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
         ent_coef=config.training.ent_coef,
         policy_kwargs=policy_kwargs,
         tensorboard_log=str(log_dir / "tensorboard"),
+        device=args.device,
     )
     
     # Callbacks
@@ -116,18 +147,18 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
         eval_env,
         best_model_save_path=str(model_dir / "best"),
         log_path=str(log_dir / "eval"),
-        eval_freq=config.training.eval_freq,
+        eval_freq=max(1, config.training.eval_freq // args.n_envs),  # SB3 counts vec-env calls
         n_eval_episodes=config.training.eval_episodes,
         deterministic=True,
     )
     
     checkpoint_callback = CheckpointCallback(
-        save_freq=config.training.save_freq,
+        save_freq=max(1, config.training.save_freq // args.n_envs),  # SB3 counts vec-env calls
         save_path=str(model_dir / "checkpoints"),
         name_prefix="pursuer_model",
     )
     
-    callbacks = CallbackList([eval_callback, checkpoint_callback])
+    callbacks = CallbackList([eval_callback, checkpoint_callback, ThroughputCallback()])
     
     # Train
     console.print("\n[bold green]Starting pursuer training...[/bold green]")
@@ -202,19 +233,20 @@ def train_evaders(config: MultiAgentConfig, args: argparse.Namespace):
         ent_coef=config.training.ent_coef,
         policy_kwargs=policy_kwargs,
         tensorboard_log=str(log_dir / "tensorboard"),
+        device=args.device,
     )
     
     eval_callback = EvalCallback(
         eval_env,
         best_model_save_path=str(model_dir / "best"),
         log_path=str(log_dir / "eval"),
-        eval_freq=config.training.eval_freq,
+        eval_freq=max(1, config.training.eval_freq // args.n_envs),  # SB3 counts vec-env calls
         n_eval_episodes=config.training.eval_episodes,
         deterministic=True,
     )
     
     checkpoint_callback = CheckpointCallback(
-        save_freq=config.training.save_freq,
+        save_freq=max(1, config.training.save_freq // args.n_envs),  # SB3 counts vec-env calls
         save_path=str(model_dir / "checkpoints"),
         name_prefix="evader_model",
     )
@@ -358,37 +390,67 @@ def main():
         help="Training mode: pursuers, evaders, or alternating (self-play)"
     )
     
-    # Training parameters
-    parser.add_argument("--timesteps", type=int, default=1_000_000, help="Total timesteps")
-    parser.add_argument("--n-envs", type=int, default=8, help="Number of parallel environments")
+    # Preset: "default" = TrainingConfig defaults, "quick" = short RL-mode pursuer run
+    parser.add_argument(
+        "--preset", type=str, default="default", choices=["default", "quick"],
+        help="Training preset (quick = ~1.5M steps, small net, frequent eval)"
+    )
+    parser.add_argument(
+        "--decision-mode", type=str, default=None, choices=["rl", "heuristic"],
+        help="Pursuer decision mode: rl (policy picks guard/return/chase) or heuristic (decide_action)"
+    )
+    parser.add_argument(
+        "--device", type=str, default="cpu",
+        help="Torch device (cpu is fastest for these small MLPs; mps/cuda also accepted)"
+    )
+    
+    # Training parameters (None = take from the config/preset)
+    parser.add_argument("--timesteps", type=int, default=None, help="Total timesteps")
+    parser.add_argument("--n-envs", type=int, default=None, help="Number of parallel environments")
     parser.add_argument("--name", type=str, default="multi_agent", help="Experiment name")
     
-    # Environment parameters
-    parser.add_argument("--num-stations", type=int, default=2, help="Number of stations")
-    parser.add_argument("--num-evaders", type=int, default=3, help="Number of evaders")
-    parser.add_argument("--arena-radius", type=float, default=50.0, help="Arena radius")
+    # Environment overrides (None = keep the tuned values in src/multi_config.py)
+    parser.add_argument("--num-stations", type=int, default=None, help="Number of stations")
+    parser.add_argument("--num-evaders", type=int, default=None, help="Number of evaders")
+    parser.add_argument("--arena-radius", type=float, default=None, help="Arena radius")
     
-    # Pursuer parameters
-    parser.add_argument("--radar-range", type=float, default=15.0, help="Pursuer radar range")
-    parser.add_argument("--pursuer-speed", type=float, default=10.0, help="Pursuer max speed")
+    # Pursuer overrides
+    parser.add_argument("--radar-range", type=float, default=None, help="Pursuer radar range")
+    parser.add_argument("--pursuer-speed", type=float, default=None, help="Pursuer max speed")
     
-    # Evader parameters
-    parser.add_argument("--evader-speed", type=float, default=6.0, help="Evader max speed")
-    parser.add_argument("--detection-range", type=float, default=20.0, help="Evader detection range")
+    # Evader overrides
+    parser.add_argument("--evader-speed", type=float, default=None, help="Evader max speed")
+    parser.add_argument("--detection-range", type=float, default=None, help="Evader detection range")
     
     args = parser.parse_args()
     
     # Build config
-    config = get_default_multi_config()
+    if args.preset == "quick":
+        config = get_quick_pursuer_training_config()
+    else:
+        config = get_default_multi_config()
     
-    # Apply command line overrides
-    config.station.num_stations = args.num_stations
-    config.evader.num_evaders = args.num_evaders
-    config.arena.radius = args.arena_radius
-    config.pursuer.radar_range = args.radar_range
-    config.pursuer.max_speed = args.pursuer_speed
-    config.evader.max_speed = args.evader_speed
-    config.evader.detection_range = args.detection_range
+    # Apply command line overrides only when given, so the tuned config is not silently replaced
+    if args.decision_mode is not None:
+        config.pursuer.decision_mode = args.decision_mode
+    if args.num_stations is not None:
+        config.station.num_stations = args.num_stations
+    if args.num_evaders is not None:
+        config.evader.num_evaders = args.num_evaders
+    if args.arena_radius is not None:
+        config.arena.radius = args.arena_radius
+    if args.radar_range is not None:
+        config.pursuer.radar_range = args.radar_range
+    if args.pursuer_speed is not None:
+        config.pursuer.max_speed = args.pursuer_speed
+    if args.evader_speed is not None:
+        config.evader.max_speed = args.evader_speed
+    if args.detection_range is not None:
+        config.evader.detection_range = args.detection_range
+    if args.timesteps is None:
+        args.timesteps = config.training.total_timesteps
+    if args.n_envs is None:
+        args.n_envs = config.training.n_envs
     
     # Train
     if args.mode == "pursuers":

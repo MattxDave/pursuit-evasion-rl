@@ -1,9 +1,7 @@
-# Pursuit-Evasion Hybrid RL - Docker Compose
-# ==========================================
+# Pursuit-Evasion RL - Docker Compose
 
 services:
-  # Training service
-  train:
+  train-robust:
     build:
       context: .
       dockerfile: Dockerfile
@@ -11,29 +9,29 @@ services:
       - ./models:/app/models
       - ./logs:/app/logs
     command: >
-      python train.py 
-      --timesteps 1000000 
-      --n-envs 8 
-      --name docker_training
+      python train_robust.py
+      --timesteps 1000000
+      --n-envs 8
 
-  # Evaluation service - compare hybrid vs classical
-  evaluate:
+  train-multi:
     build:
       context: .
       dockerfile: Dockerfile
     volumes:
       - ./models:/app/models
-      - ./eval_comparison:/app/eval_comparison
+      - ./logs:/app/logs
     command: >
-      python compare_hybrid_vs_classical.py 
-      --model models/docker_training/best/best_model.zip 
-      --episodes 50 
-      --evader-speed 5.0 
-      --no-plot
-    depends_on:
-      - train
+      python train_multi.py
+      --mode alternating
+      --timesteps 1000000
+      --n-envs 8
 
-  # Interactive shell for development
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: python test_logic.py
+
   dev:
     build:
       context: .

@@ -1,155 +1,77 @@
-# Pursuit-Evasion RL - Repository Package
+# Pursuit-Evasion RL - GitHub Setup
 
-## 📦 Package Contents
+This repository is already structured for sharing. Use this guide to publish a clean source-only copy to GitHub.
 
-Your repository has been prepared and is ready to push to GitHub!
+## Included in the Shareable Repo
 
-### Files Included:
-- ✅ Source code (`src/` directory with all modules)
-- ✅ Training scripts (single and multi-agent)
-- ✅ Simulation and visualization tools
-- ✅ Docker configuration
-- ✅ Requirements file
-- ✅ README with comprehensive documentation
-- ✅ LICENSE (MIT)
-- ✅ .gitignore (excludes logs, models, cache files)
-- ✅ GitHub Actions workflow for CI
-- ✅ Contributing guidelines
+- Source code in `src/`
+- Training and simulation entry points in the repo root
+- Utility scripts in `tools/`
+- Docker files, `requirements.txt`, `README.md`, `LICENSE`, and CI config
 
-### Files Excluded (via .gitignore):
-- ❌ Training logs (170MB+ in models/)
-- ❌ Model checkpoints (can be regenerated)
-- ❌ Python cache files
-- ❌ Evaluation outputs
-- ❌ Temporary files
+## Excluded from Version Control
 
-## 🚀 Push to GitHub
+- `logs/`
+- `models/`
+- `.venv/`
+- Python cache directories and temporary outputs
 
-### Option 1: Interactive Setup (Recommended)
-Run the setup script:
+## Push to GitHub
+
+### Option 1: Interactive Helper
+
 ```bash
-cd /Users/Matthew/Uarc\(PE\)/pursuit_hybrid_expanded_20251214
-./setup_github.sh
+cd /Users/Matthew/pur
+./tools/setup_github.sh
 ```
 
 ### Option 2: Manual Setup
 
-1. **Create repository on GitHub:**
-   - Go to https://github.com/new
-   - Repository name: `pursuit-evasion-rl` (or your choice)
-   - Description: "Multi-agent pursuit-evasion with hybrid reinforcement learning"
-   - Choose visibility (public/private)
-   - **DO NOT** initialize with README, .gitignore, or license (we already have these)
+1. Create a new empty repository on GitHub at https://github.com/new
+2. Do not initialize it with a README, license, or `.gitignore`
+3. Run:
 
-2. **Configure git (if needed):**
-   ```bash
-   git config --global user.name "Your Name"
-   git config --global user.email "your.email@example.com"
-   ```
-
-3. **Push to GitHub:**
-   ```bash
-   cd /Users/Matthew/Uarc\(PE\)/pursuit_hybrid_expanded_20251214
-   git remote add origin https://github.com/YOUR_USERNAME/pursuit-evasion-rl.git
-   git branch -M main
-   git push -u origin main
-   ```
-
-### Option 3: Using GitHub CLI
-If you have GitHub CLI installed:
 ```bash
-cd /Users/Matthew/Uarc\(PE\)/pursuit_hybrid_expanded_20251214
+cd /Users/Matthew/pur
+git remote add origin https://github.com/YOUR_USERNAME/pursuit-evasion-rl.git
+git branch -M main
+git push -u origin main
+```
+
+### Option 3: GitHub CLI
+
+```bash
+cd /Users/Matthew/pur
 gh repo create pursuit-evasion-rl --public --source=. --remote=origin --push
 ```
 
-## 📊 Repository Statistics
+## Quick Checks Before Pushing
 
-- **Total files committed:** 31
-- **Lines of code:** 8,855+
-- **Python modules:** 10 in `src/`
-- **Training scripts:** 3 (train.py, train_multi.py, train_robust.py)
-- **Simulation scripts:** 4 (simulate.py, simulate_multi.py, live_simulation.py, visualize_multi.py)
+```bash
+git status
+python test_logic.py
+docker build -t pursuit-evasion-rl .
+```
 
-## 🔍 What's New
+## Suggested Repository Topics
 
-Added for GitHub:
-1. **`.gitignore`** - Excludes large files (logs, models) and temporary files
-2. **`LICENSE`** - MIT License for open-source distribution
-3. **`CONTRIBUTING.md`** - Guidelines for contributors
-4. **`.github/workflows/python-test.yml`** - CI workflow for automated testing
-5. **`setup_github.sh`** - Interactive setup helper
+- `reinforcement-learning`
+- `multi-agent-systems`
+- `pursuit-evasion`
+- `python`
+- `stable-baselines3`
+- `gymnasium`
 
-## 📝 Post-Push Recommendations
+## Troubleshooting
 
-After pushing to GitHub:
+- **Push rejected**: confirm the remote repository is empty.
+- **Authentication failed**: use a GitHub personal access token or SSH remote.
+- **Large files warning**: make sure `git status` does not show `logs/` or `models/`.
 
-1. **Add repository topics** for discoverability:
-   - reinforcement-learning
-   - multi-agent-systems
-   - pursuit-evasion
-   - python
-   - stable-baselines3
-   - gymnasium
+## After Pushing
 
-2. **Enable GitHub Actions** (should be automatic)
+- Verify the README renders correctly.
+- Check that GitHub Actions start successfully.
+- Optionally add badges, sample media, or release assets later.
 
-3. **Add repository description** on GitHub
-
-4. **Consider adding:**
-   - Sample trained models (as releases)
-   - Demo videos or GIFs
-   - Badges to README (build status, license, etc.)
-
-5. **Optional: Add badges to README:**
-   ```markdown
-   ![Python](https://img.shields.io/badge/python-3.9+-blue.svg)
-   ![License](https://img.shields.io/badge/license-MIT-green.svg)
-   ![Tests](https://github.com/YOUR_USERNAME/pursuit-evasion-rl/workflows/Python%20Tests/badge.svg)
-   ```
-
-## 🔗 Quick Links After Setup
-
-Once pushed, your repository will be at:
-- **Repository:** https://github.com/YOUR_USERNAME/pursuit-evasion-rl
-- **Actions:** https://github.com/YOUR_USERNAME/pursuit-evasion-rl/actions
-- **Issues:** https://github.com/YOUR_USERNAME/pursuit-evasion-rl/issues
-
-## 💡 Tips
-
-- **First push might take a few minutes** depending on your connection
-- **Verify the push** by visiting your repository on GitHub
-- **Clone it fresh** to test that everything works:
-  ```bash
-  git clone https://github.com/YOUR_USERNAME/pursuit-evasion-rl.git
-  cd pursuit-evasion-rl
-  pip install -r requirements.txt
-  python train.py --preset fast
-  ```
-
-## ✅ Verification Checklist
-
-After pushing, verify:
-- [ ] All source files are present
-- [ ] README displays correctly
-- [ ] Requirements.txt is accessible
-- [ ] GitHub Actions workflow runs successfully
-- [ ] License is recognized by GitHub
-- [ ] .gitignore is working (logs/ and models/ should not be in repo)
-
-## 🆘 Troubleshooting
-
-**Problem:** Git push rejected
-- **Solution:** Make sure you created an empty repository (no README/license)
-
-**Problem:** Authentication failed
-- **Solution:** Use a Personal Access Token or SSH key
-- Generate token at: https://github.com/settings/tokens
-
-**Problem:** Large files warning
-- **Solution:** Verify .gitignore is working: `git status` should not show logs/ or models/
-
----
-
-**Ready to push!** 🚀
-
-Run `./setup_github.sh` or follow the manual steps above.
+Run `./tools/setup_github.sh` if you want the guided flow.

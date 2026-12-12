@@ -5,7 +5,7 @@ Configuration for multi-pursuer, multi-evader pursuit-evasion with stations.
 """
 
 from dataclasses import dataclass, field, asdict
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Dict, Any, Tuple
 import json
 import yaml
 from pathlib import Path
@@ -14,7 +14,7 @@ from pathlib import Path
 @dataclass
 class ArenaConfig:
     """Arena/playfield parameters."""
-    radius: float = 45.0                    # Tighter arena -> more action
+    radius: float = 80.0                    # Spacious arena
     capture_radius: float = 2.5             # Generous capture reach for pursuers
     station_capture_radius: float = 3.0     # Distance for evader to capture station
     dt: float = 0.1                         # Time step
@@ -27,7 +27,7 @@ class StationConfig:
     num_stations: int = 2                   # Number of stations to guard
     station_radius: float = 5.0             # Physical size of station (evader goal)
     pursuers_per_station: int = 2           # Pursuers guarding each station
-    min_station_separation: float = 25.0    # Min distance between stations
+    min_station_separation: float = 60.0    # Stations placed far apart (opposite sides)
     spawn_radius_from_center: float = 0.5   # Station spawn range (fraction of arena)
     capture_time: float = 2.0              # Time evader must stay at station to capture (2s = 20 steps)
 
@@ -52,20 +52,31 @@ class PursuerConfig:
     
     # Behavior thresholds
     return_to_base_battery: float = 15.0    # Lower threshold — stay in fight longer
-    intercept_priority_distance: float = 40.0  # React to threats further out
+    intercept_priority_distance: float = 40.0  # Evader within this distance of an active station counts as a threat
 
     # Guard patrol behavior
-    guard_patrol_radius: float = 3.5        # Patrol radius around station (meters)
-    guard_patrol_speed: float = 0.4         # Patrol speed as fraction of max
-    max_time_away_from_station: float = 8.0 # Seconds a partner can be away before forcing guard
+    guard_patrol_radius: float = 7.0        # Tighter patrol perimeter around station
+    guard_patrol_speed: float = 0.5         # Patrol speed as fraction of max
+    max_chase_distance: float = 18.0        # Don't chase too far from station
+    max_time_away_from_station: float = 6.0 # Seconds before forcing return
+
+    # Decision-making
+    decision_mode: str = "rl"               # "rl": policy picks guard/return/chase; "heuristic": decide_action() state machine
+    hard_battery_override: bool = True      # In rl mode, force 'return' when battery < return_to_base_battery
+
+    # Claim arbitration (post-decision, RL decisions only — never applied to decide_action()):
+    # overlap on one evader is allowed unless it leaves a threatening evader unclaimed;
+    # then the weaker claimant is redirected to it.
+    claim_arbitration: bool = True
+    claim_redirect_range: float = 30.0      # Only redirect to an unclaimed threat within this distance of the pursuer
 
 
 @dataclass
 class EvaderConfig:
     """Smart evader agent parameters."""
     num_evaders: int = 3                    # Number of evaders in flock
-    max_speed: float = 11.0                 # SIGNIFICANTLY faster than pursuers (9.0)!
-    turn_rate_deg: float = 500.0            # EXTREMELY agile - can out-turn pursuers
+    max_speed: float = 12.5                 # Faster than pursuers — hard to catch
+    turn_rate_deg: float = 600.0            # Extremely agile — can juke pursuers
     
     # Flock formation
     flock_separation: float = 3.0           # Preferred distance between evaders
@@ -73,14 +84,14 @@ class EvaderConfig:
     flock_alignment: float = 0.3            # Alignment strength
     
     # Sensing
-    detection_range: float = 40.0           # Early warning of pursuers
-    comm_range: float = 30.0                # Better communication range
+    detection_range: float = 50.0           # Wider early warning of pursuers
+    comm_range: float = 35.0                # Better communication range
     
     # Mission
-    goal_attraction: float = 0.7            # Weight toward goal vs evasion
+    goal_attraction: float = 0.9            # Strong bias toward attacking stations
     
     # Decoy behavior
-    decoy_sacrifice_threshold: float = 0.3  # Probability to become decoy when needed
+    decoy_sacrifice_threshold: float = 0.4  # More willing to sacrifice for the team
 
 
 @dataclass
@@ -99,20 +110,23 @@ class FlockConfig:
 class PursuerRewardConfig:
     """Reward shaping for pursuer RL policy."""
     # Terminal
-    capture_evader: float = 30.0            # Strong reward for captures
+    capture_evader: float = 20.0            # Moderate capture reward
     all_evaders_escaped: float = -20.0
     evader_reached_goal: float = -25.0      # Harsh penalty for losing a station
     timeout: float = -3.0                   # Lighter timeout penalty (surviving is ok)
     
     # Shaping
-    closing_distance: float = 1.0           # Stronger chase incentive
-    radar_detection_bonus: float = 0.2
-    return_to_station_bonus: float = 2.0
+    closing_distance: float = 0.3           # Reduced — don't chase blindly across map
+    radar_detection_bonus: float = 0.3      # Reward spotting threats early
+    return_to_station_bonus: float = 3.0    # Strong incentive to get back
     coordination_bonus: float = 0.5         # Reward for good team coordination
+    patrol_zone_bonus: float = 0.05         # Lighter patrol zone reward
     
     # Penalties
     time_penalty: float = -0.005
-    leave_station_unguarded: float = -2.0   # Harsher penalty for leaving station open
+    return_in_zone_penalty: float = 0.0     # Per-step penalty for choosing 'return' while already in the patrol zone (rl mode)
+    leave_station_unguarded: float = -4.0   # Severe penalty for leaving station open
+    too_far_from_station: float = -0.15     # Penalty for straying beyond patrol zone
     low_battery_penalty: float = -0.1
 
 
@@ -120,19 +134,20 @@ class PursuerRewardConfig:
 class EvaderRewardConfig:
     """Reward shaping for evader RL policy."""
     # Terminal
-    reach_goal: float = 30.0                # Higher reward for capturing station (was 25)
-    captured: float = -15.0                 # Less harsh penalty (was -20)
-    timeout: float = 8.0                    # Surviving is good (was 5)
+    reach_goal: float = 40.0                # Big reward — capturing stations is the mission
+    captured: float = -12.0                 # Moderate penalty — learn to dodge but still take risks
+    timeout: float = 3.0                    # Surviving is ok but attacking is better
     
     # Shaping  
-    progress_to_goal: float = 1.0           # Stronger goal attraction (was 0.5)
-    evasion_success: float = 0.8            # Reward for escaping pursuer (was 0.3)
-    decoy_sacrifice: float = 8.0            # Reward when sacrifice helps team (was 5)
+    progress_to_goal: float = 2.0           # Strong pull toward stations
+    evasion_success: float = 0.6            # Reward dodging pursuers at close range
+    decoy_sacrifice: float = 10.0           # Big reward when sacrifice helps team
+    station_pressure_bonus: float = 0.5     # Reward for being near/pressuring station
     
     # Penalties
-    time_penalty: float = -0.01             # Less harsh time penalty (was -0.02)
-    flock_separation_penalty: float = -0.05 # Less harsh separation penalty (was -0.1)
-    detected_penalty: float = -0.02         # Less harsh detection penalty (was -0.05)
+    time_penalty: float = -0.02             # Punish wasting time — be aggressive
+    flock_separation_penalty: float = -0.03 # Light — allow splitting for multi-prong attacks
+    detected_penalty: float = -0.01         # Slight penalty — be aware of pursuers
 
 
 @dataclass
@@ -237,11 +252,40 @@ def get_default_multi_config() -> MultiAgentConfig:
     return MultiAgentConfig()
 
 
-def get_small_multi_config() -> MultiAgentConfig:
-    """Smaller scenario for testing."""
+def get_quick_pursuer_training_config() -> MultiAgentConfig:
+    """
+    Shortest reasonable pursuer training run for the RL decision mode.
+
+    Sized for ~1.5M steps at ~2k steps/s with 8 subprocess envs: small network,
+    short rollouts, frequent eval. Environment settings are left at defaults.
+    """
     cfg = MultiAgentConfig()
-    cfg.arena.radius = 30.0
-    cfg.station.num_stations = 1
-    cfg.evader.num_evaders = 2
-    cfg.training.total_timesteps = 500_000
+    cfg.pursuer.decision_mode = "rl"
+
+    # Scenario: with the default 600 deg/s evader turn rate no pursuer strategy ever captures
+    # (0.00 captures/episode measured), so parking on the station is the rational optimum.
+    # Matching the pursuer's 200 deg/s makes captures feasible (~2/episode for a threat-chaser).
+    cfg.evader.turn_rate_deg = 200.0
+
+    # Reward table tuned against the v1 collapse (98% 'return', parked stalemate, 0 captures):
+    r = cfg.pursuer_rewards
+    r.timeout = -40.0               # per pursuer; a 1500-step stalemate now costs more than a lost station (~-36)
+    r.closing_distance = 1.0        # chase shaping ~0.1-0.5/step near station, was ~0.03 (below patrol bonus)
+    r.patrol_zone_bonus = 0.01      # parking earned +75/episode at 0.05; now +15
+    r.return_in_zone_penalty = -0.02  # 'return' while parked nets negative; 'guard' while parked nets +0.01
+
+    t = cfg.training
+    t.total_timesteps = 1_500_000
+    t.n_envs = 8
+    t.n_steps = 512
+    t.batch_size = 512
+    t.n_epochs = 6
+    t.ent_coef = 0.01
+    t.policy_layers = (128, 128)
+    t.value_layers = (128, 128)
+    t.eval_freq = 50_000
+    t.eval_episodes = 10
+    t.save_freq = 100_000
     return cfg
+
+

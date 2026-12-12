@@ -1,486 +1,304 @@
+#!/usr/bin/env python3
 """
-Multi-Agent Simulation & Visualization
-======================================
-Run and visualize multi-agent pursuit-evasion scenarios.
+Multi-Agent Simulation, Batch Evaluation & Recording
+====================================================
+Same tactical view as live_simulation.py (drawing lives in src/tactical_viz.py),
+plus batch evaluation without rendering and frame recording to GIF / MP4.
+Visuals only: nothing here changes agent behaviour.
+
+Usage:
+    python simulate_multi.py                                    # one heuristic episode, rendered
+    python simulate_multi.py --preset quick --pursuer-model models/<run>/best/best_model.zip
+    python simulate_multi.py --episodes 10 --no-render          # batch stats only
+    python simulate_multi.py --save-video demo.gif              # record (GIF needs nothing extra)
+    python simulate_multi.py --save-video demo.mp4              # MP4 if ffmpeg is on PATH, else falls back to GIF
 """
 
 import argparse
+import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Any, Dict, List, Optional
 
 import numpy as np
+import matplotlib
 import matplotlib.pyplot as plt
-from matplotlib.patches import Circle, FancyArrow
-from matplotlib.lines import Line2D
-import matplotlib.animation as animation
 
-from stable_baselines3 import PPO
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from src.multi_config import MultiAgentConfig, get_default_multi_config
-from src.multi_environment import (
-    MultiAgentPursuitEnv,
-    PursuerTrainingEnv,
-    EvaderTrainingEnv,
+from src.multi_config import (
+    MultiAgentConfig,
+    get_default_multi_config,
+    get_quick_pursuer_training_config,
 )
-from src.multi_agents import PursuerState, EvaderRole
+from src.multi_environment import MultiAgentPursuitEnv
+from src.tactical_viz import TacticalRenderer, VisualConfig
 
 
-class MultiAgentSimulator:
-    """Simulator for multi-agent pursuit-evasion."""
-    
+def _load_model(path: Optional[str], label: str):
+    if not path:
+        return None
+    if not Path(path).exists():
+        print(f"WARNING: {label} model not found at {path}; using heuristic {label}s")
+        return None
+    from stable_baselines3 import PPO
+    model = PPO.load(path, device="cpu")
+    print(f"Loaded {label} model: {path}")
+    return model
+
+
+def _outcome(env: MultiAgentPursuitEnv, terminated: bool) -> str:
+    if all(e.is_captured for e in env.evaders):
+        return "PURSUERS WIN — ALL EVADERS CAPTURED"
+    if terminated:
+        return "STATION LOST — EVADERS WIN"
+    return "TIME OUT — STATIONS HELD"
+
+
+class EliteMultiAgentSimulator:
+    """Episode runner with optional rendering and recording."""
+
     def __init__(
         self,
         config: MultiAgentConfig,
         pursuer_model_path: Optional[str] = None,
         evader_model_path: Optional[str] = None,
+        fullscreen: bool = False,
+        record_video: bool = False,
     ):
         self.config = config
-        self.env = MultiAgentPursuitEnv(
-            config=config,
-            train_pursuers=pursuer_model_path is not None,
-            train_evaders=evader_model_path is not None,
-            render_mode="human",
-        )
-        
-        # Load models if provided
-        self.pursuer_model = None
-        self.evader_model = None
-        
-        if pursuer_model_path:
-            self.pursuer_model = PPO.load(pursuer_model_path)
-            print(f"Loaded pursuer model from {pursuer_model_path}")
-        
-        if evader_model_path:
-            self.evader_model = PPO.load(evader_model_path)
-            print(f"Loaded evader model from {evader_model_path}")
-    
+        self.vcfg = VisualConfig()
+        self.record_video = record_video
+        self.fullscreen = fullscreen
+        self.env = MultiAgentPursuitEnv(config=config)
+        self.pursuer_model = _load_model(pursuer_model_path, "pursuer")
+        self.evader_model = _load_model(evader_model_path, "evader")
+        self.fig = None
+        self.renderer: Optional[TacticalRenderer] = None
+
+    # ---------------------------------------------------------------- figure
+    def _ensure_figure(self):
+        if self.fig is not None:
+            return
+        plt.style.use('dark_background')
+        self.fig = plt.figure(figsize=(16, 9.5), dpi=100)
+        self.fig.patch.set_facecolor(self.vcfg.BG)
+        gs = self.fig.add_gridspec(2, 2, height_ratios=[3.2, 1], width_ratios=[3.3, 1],
+                                   left=0.005, right=0.995, top=0.995, bottom=0.005,
+                                   hspace=0.03, wspace=0.02)
+        self.ax_main = self.fig.add_subplot(gs[:, 0])
+        self.ax_log = self.fig.add_subplot(gs[0, 1])
+        self.ax_legend = self.fig.add_subplot(gs[1, 1])
+        for ax in (self.ax_main, self.ax_log, self.ax_legend):
+            ax.axis('off')
+        if self.fullscreen and not self.record_video:
+            try:
+                self.fig.canvas.manager.full_screen_toggle()
+            except Exception:
+                pass
+
+    def render_frame(self, done: bool = False, terminated: bool = False) -> Optional[np.ndarray]:
+        """Draw the current state; returns an RGB frame when recording."""
+        self._ensure_figure()
+        self.renderer.draw_arena(self.ax_main)
+        self.renderer.draw_event_log(self.ax_log)
+        self.renderer.draw_legend(self.ax_legend)
+        if done:
+            self.ax_main.text(0.5, 0.06, _outcome(self.env, terminated), transform=self.ax_main.transAxes,
+                              fontsize=16, fontweight='bold', color=self.vcfg.HUD_TEXT, ha='center',
+                              va='center', zorder=30,
+                              bbox=dict(boxstyle='round,pad=0.5', facecolor=self.vcfg.HUD_BG,
+                                        edgecolor=self.vcfg.ARENA_EDGE, linewidth=1.5))
+        self.fig.canvas.draw()
+        if self.record_video:
+            rgba = np.asarray(self.fig.canvas.buffer_rgba())
+            return rgba[..., :3].copy()
+        if not matplotlib.get_backend().lower().startswith('agg'):
+            plt.pause(0.001)
+        return None
+
+    # ---------------------------------------------------------------- episodes
     def run_episode(
         self,
         render: bool = True,
-        render_delay: float = 0.05,
+        render_delay: float = 0.02,
         verbose: bool = True,
+        save_video: Optional[str] = None,
+        seed: Optional[int] = None,
+        max_steps: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Run a single episode and return statistics."""
-        obs, info = self.env.reset()
-        
-        episode_stats = {
-            'steps': 0,
-            'captures': [],
-            'goals_reached': [],
-            'pursuer_rewards': 0.0,
-            'evader_rewards': 0.0,
-            'final_active_evaders': 0,
+        obs, _ = self.env.reset(seed=seed)
+        if self.renderer is None:
+            self.renderer = TacticalRenderer(self.env)
+        else:
+            self.renderer.reset_episode()
+
+        stats: Dict[str, Any] = {
+            'steps': 0, 'captures': [], 'goals_reached': [],
+            'pursuer_rewards': 0.0, 'evader_rewards': 0.0,
+            'frames': [] if save_video else None,
         }
-        
-        done = False
-        
-        while not done:
-            # Get actions
-            pursuer_actions = None
-            evader_actions = None
-            
-            if self.pursuer_model:
-                pursuer_obs = obs['pursuers'].flatten()
-                pursuer_actions, _ = self.pursuer_model.predict(pursuer_obs, deterministic=True)
-                pursuer_actions = pursuer_actions.reshape(self.env.num_pursuers, 2)
-            
-            if self.evader_model:
-                evader_obs = obs['evaders'].flatten()
-                evader_actions, _ = self.evader_model.predict(evader_obs, deterministic=True)
-                # Evader actions are now 3-dim: [throttle, heading_adj, decoy_signal]
-                evader_actions = evader_actions.reshape(self.env.num_evaders, 3)
-            
-            action = {
-                'pursuers': pursuer_actions,
-                'evaders': evader_actions,
-            }
-            
-            obs, rewards, terminated, truncated, info = self.env.step(action)
+        done = terminated = False
+        t_start = time.perf_counter()
+
+        while not done and (max_steps is None or stats['steps'] < max_steps):
+            pursuer_actions = evader_actions = None
+            if self.pursuer_model is not None:
+                a, _ = self.pursuer_model.predict(obs['pursuers'].flatten(), deterministic=True)
+                pursuer_actions = np.asarray(a).reshape(self.env.num_pursuers, 2)
+            if self.evader_model is not None:
+                a, _ = self.evader_model.predict(obs['evaders'].flatten(), deterministic=True)
+                evader_actions = np.asarray(a).reshape(self.env.num_evaders, 3)
+
+            obs, rewards, terminated, truncated, info = self.env.step(
+                {'pursuers': pursuer_actions, 'evaders': evader_actions})
             done = terminated or truncated
-            
-            episode_stats['steps'] += 1
-            episode_stats['pursuer_rewards'] += float(rewards['pursuers'].sum())
-            episode_stats['evader_rewards'] += float(rewards['evaders'].sum())
-            
-            if info.get('captured'):
-                episode_stats['captures'].extend(info['captured'])
-            if info.get('reached_goal'):
-                episode_stats['goals_reached'].extend(info['reached_goal'])
-            
+            self.renderer.observe(info)
+
+            stats['steps'] += 1
+            stats['pursuer_rewards'] += float(rewards['pursuers'].sum())
+            stats['evader_rewards'] += float(rewards['evaders'].sum())
+            stats['captures'].extend(info.get('captured', []))
+            stats['goals_reached'].extend(info.get('reached_goal', []))
+
             if render:
-                self.env.render()
-                time.sleep(render_delay)
-        
-        episode_stats['final_active_evaders'] = info.get('num_active_evaders', 0)
-        episode_stats['num_captured'] = info.get('num_captured', 0)
-        episode_stats['num_at_goal'] = info.get('num_at_goal', 0)
-        
+                frame = self.render_frame(done=done, terminated=terminated)
+                if save_video and frame is not None:
+                    stats['frames'].append(frame)
+                if render_delay and not self.record_video:
+                    time.sleep(render_delay)
+
+        stats['num_captured'] = sum(e.is_captured for e in self.env.evaders)
+        stats['num_at_goal'] = sum(e.is_at_goal for e in self.env.evaders)
+        stats['final_active_evaders'] = self.env.num_evaders - stats['num_captured'] - stats['num_at_goal']
+        stats['stations_lost'] = sum(not s.is_active for s in self.env.stations)
+        stats['redirects'] = self.renderer.redirects_total
+        stats['outcome'] = _outcome(self.env, terminated)
+        stats['wall_time'] = time.perf_counter() - t_start
+
         if verbose:
-            print(f"\n--- Episode Complete ---")
-            print(f"Steps: {episode_stats['steps']}")
-            print(f"Captures: {episode_stats['num_captured']}")
-            print(f"Goals Reached: {episode_stats['num_at_goal']}")
-            print(f"Pursuer Reward: {episode_stats['pursuer_rewards']:.2f}")
-            print(f"Evader Reward: {episode_stats['evader_rewards']:.2f}")
-        
-        return episode_stats
-    
-    def run_batch(
-        self,
-        num_episodes: int,
-        render: bool = False,
-        verbose: bool = True,
-    ) -> Dict[str, Any]:
-        """Run multiple episodes and aggregate statistics."""
-        all_stats = []
-        
+            print(f"\n--- Episode complete: {stats['outcome']} ---")
+            print(f"Steps: {stats['steps']}   sim time: {self.env.current_time:.1f} s   "
+                  f"wall: {stats['wall_time']:.1f} s")
+            print(f"Captures: {stats['num_captured']}   stations lost: {stats['stations_lost']}   "
+                  f"redirects: {stats['redirects']}")
+            print(f"Pursuer reward: {stats['pursuer_rewards']:.2f}   evader reward: {stats['evader_rewards']:.2f}")
+
+        if save_video and stats['frames']:
+            self._save_video(stats['frames'], save_video)
+        return stats
+
+    def run_batch(self, num_episodes: int, render: bool = False, verbose: bool = True,
+                  seed: Optional[int] = None) -> Dict[str, Any]:
+        all_stats: List[Dict[str, Any]] = []
         for i in range(num_episodes):
             if verbose:
                 print(f"\nEpisode {i + 1}/{num_episodes}")
-            
-            stats = self.run_episode(render=render, verbose=verbose)
-            all_stats.append(stats)
-        
-        # Aggregate
+            all_stats.append(self.run_episode(render=render, verbose=verbose,
+                                              seed=None if seed is None else seed + i))
+        n_ev = self.config.evader.num_evaders
         agg = {
             'num_episodes': num_episodes,
-            'avg_steps': np.mean([s['steps'] for s in all_stats]),
-            'avg_captures': np.mean([s['num_captured'] for s in all_stats]),
-            'avg_goals': np.mean([s['num_at_goal'] for s in all_stats]),
-            'capture_rate': np.mean([s['num_captured'] / self.config.evader.num_evaders for s in all_stats]),
-            'goal_rate': np.mean([s['num_at_goal'] / self.config.evader.num_evaders for s in all_stats]),
-            'avg_pursuer_reward': np.mean([s['pursuer_rewards'] for s in all_stats]),
-            'avg_evader_reward': np.mean([s['evader_rewards'] for s in all_stats]),
+            'avg_steps': float(np.mean([s['steps'] for s in all_stats])),
+            'avg_captures': float(np.mean([s['num_captured'] for s in all_stats])),
+            'capture_rate': float(np.mean([s['num_captured'] / n_ev for s in all_stats])),
+            'pursuer_wins': sum(s['num_captured'] == n_ev for s in all_stats),
+            'stations_lost': sum(s['stations_lost'] > 0 for s in all_stats),
+            'avg_pursuer_reward': float(np.mean([s['pursuer_rewards'] for s in all_stats])),
+            'avg_evader_reward': float(np.mean([s['evader_rewards'] for s in all_stats])),
         }
-        
         if verbose:
-            print(f"\n{'='*50}")
-            print(f"Batch Results ({num_episodes} episodes)")
-            print(f"{'='*50}")
-            print(f"Avg Steps: {agg['avg_steps']:.1f}")
-            print(f"Avg Captures: {agg['avg_captures']:.2f}")
-            print(f"Avg Goals Reached: {agg['avg_goals']:.2f}")
-            print(f"Capture Rate: {agg['capture_rate']*100:.1f}%")
-            print(f"Goal Rate: {agg['goal_rate']*100:.1f}%")
-            print(f"Avg Pursuer Reward: {agg['avg_pursuer_reward']:.2f}")
-            print(f"Avg Evader Reward: {agg['avg_evader_reward']:.2f}")
-        
+            print(f"\n{'=' * 50}\nBatch results ({num_episodes} episodes)\n{'=' * 50}")
+            print(f"Avg steps: {agg['avg_steps']:.1f}")
+            print(f"Avg captures: {agg['avg_captures']:.2f}  (capture rate {agg['capture_rate'] * 100:.1f}%)")
+            print(f"Pursuer wins: {agg['pursuer_wins']}   episodes with a station lost: {agg['stations_lost']}")
+            print(f"Avg pursuer reward: {agg['avg_pursuer_reward']:.2f}   "
+                  f"avg evader reward: {agg['avg_evader_reward']:.2f}")
         return agg
-    
+
+    # ---------------------------------------------------------------- video
+    def _save_video(self, frames: List[np.ndarray], path: str, fps: int = 20):
+        out = Path(path)
+        if out.suffix.lower() == '.mp4':
+            ffmpeg = shutil.which('ffmpeg')
+            if ffmpeg:
+                h, w, _ = frames[0].shape
+                cmd = [ffmpeg, '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+                       '-s', f'{w}x{h}', '-r', str(fps), '-i', '-', '-c:v', 'libx264',
+                       '-pix_fmt', 'yuv420p', '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2', str(out)]
+                proc = subprocess.run(cmd, input=b''.join(f.tobytes() for f in frames))
+                if proc.returncode == 0:
+                    print(f"Video saved: {out}  ({len(frames)} frames @ {fps} fps)")
+                    return
+                print("ffmpeg failed; falling back to GIF")
+            else:
+                print("ffmpeg not found on PATH; writing a GIF instead")
+            out = out.with_suffix('.gif')
+        from PIL import Image
+        images = [Image.fromarray(f) for f in frames]
+        images[0].save(str(out), save_all=True, append_images=images[1:],
+                       duration=int(1000 / fps), loop=0, optimize=False)
+        print(f"GIF saved: {out}  ({len(frames)} frames @ {fps} fps)")
+
     def close(self):
         self.env.close()
+        if self.fig is not None:
+            plt.close(self.fig)
 
 
-def create_trajectory_animation(
-    config: MultiAgentConfig,
-    pursuer_model_path: Optional[str] = None,
-    evader_model_path: Optional[str] = None,
-    save_path: Optional[str] = None,
-    fps: int = 20,
-) -> None:
-    """Create an animated visualization of an episode."""
-    
-    env = MultiAgentPursuitEnv(
-        config=config,
-        train_pursuers=pursuer_model_path is not None,
-        train_evaders=evader_model_path is not None,
-    )
-    
-    pursuer_model = PPO.load(pursuer_model_path) if pursuer_model_path else None
-    evader_model = PPO.load(evader_model_path) if evader_model_path else None
-    
-    # Collect trajectory data
-    obs, info = env.reset()
-    
-    trajectory_data = {
-        'pursuer_positions': [[] for _ in range(env.num_pursuers)],
-        'evader_positions': [[] for _ in range(env.num_evaders)],
-        'pursuer_states': [[] for _ in range(env.num_pursuers)],
-        'evader_roles': [[] for _ in range(env.num_evaders)],
-        'stations': [s.position.copy() for s in env.stations],
-        'goal': env.evader_goal.copy(),
-    }
-    
-    done = False
-    while not done:
-        # Record positions
-        for i, p in enumerate(env.pursuers):
-            trajectory_data['pursuer_positions'][i].append(p.position.copy())
-            trajectory_data['pursuer_states'][i].append(p.state)
-        
-        for i, e in enumerate(env.evaders):
-            trajectory_data['evader_positions'][i].append(e.position.copy())
-            trajectory_data['evader_roles'][i].append(e.role)
-        
-        # Get actions
-        pursuer_actions = None
-        evader_actions = None
-        
-        if pursuer_model:
-            pursuer_obs = obs['pursuers'].flatten()
-            pursuer_actions, _ = pursuer_model.predict(pursuer_obs, deterministic=True)
-            pursuer_actions = pursuer_actions.reshape(env.num_pursuers, 2)
-        
-        if evader_model:
-            evader_obs = obs['evaders'].flatten()
-            evader_actions, _ = evader_model.predict(evader_obs, deterministic=True)
-            evader_actions = evader_actions.reshape(env.num_evaders, 3)
-        
-        obs, _, terminated, truncated, _ = env.step({
-            'pursuers': pursuer_actions,
-            'evaders': evader_actions,
-        })
-        done = terminated or truncated
-    
-    env.close()
-    
-    # Create animation
-    fig, ax = plt.subplots(figsize=(12, 12))
-    R = config.arena.radius
-    
-    def init():
-        ax.clear()
-        ax.set_xlim(-R * 1.1, R * 1.1)
-        ax.set_ylim(-R * 1.1, R * 1.1)
-        ax.set_aspect('equal')
-        return []
-    
-    def animate(frame):
-        ax.clear()
-        
-        # Arena
-        arena = Circle((0, 0), R, fill=False, color='black', linewidth=2)
-        ax.add_patch(arena)
-        
-        # Stations
-        for pos in trajectory_data['stations']:
-            station = Circle(pos, config.station.station_radius, fill=True, color='blue', alpha=0.3)
-            ax.add_patch(station)
-            ax.plot(*pos, 'bs', markersize=10)
-        
-        # Goal
-        goal = Circle(trajectory_data['goal'], config.arena.goal_radius, fill=True, color='green', alpha=0.3)
-        ax.add_patch(goal)
-        ax.plot(*trajectory_data['goal'], 'g*', markersize=15)
-        
-        # Pursuers
-        for i in range(len(trajectory_data['pursuer_positions'])):
-            positions = trajectory_data['pursuer_positions'][i]
-            if frame < len(positions):
-                pos = positions[frame]
-                state = trajectory_data['pursuer_states'][i][frame]
-                
-                color = {
-                    PursuerState.GUARDING: 'blue',
-                    PursuerState.INTERCEPTING: 'red',
-                    PursuerState.RETURNING: 'orange',
-                    PursuerState.RECHARGING: 'cyan',
-                }.get(state, 'blue')
-                
-                ax.plot(*pos, 'o', color=color, markersize=12)
-                
-                # Trail
-                if frame > 0:
-                    trail = np.array(positions[:frame+1])
-                    ax.plot(trail[:, 0], trail[:, 1], '-', color=color, alpha=0.3, linewidth=1)
-        
-        # Evaders
-        for i in range(len(trajectory_data['evader_positions'])):
-            positions = trajectory_data['evader_positions'][i]
-            if frame < len(positions):
-                pos = positions[frame]
-                role = trajectory_data['evader_roles'][i][frame]
-                
-                if role == EvaderRole.CAPTURED:
-                    continue
-                
-                color = {
-                    EvaderRole.LEADER: 'darkgreen',
-                    EvaderRole.FOLLOWER: 'lime',
-                    EvaderRole.DECOY: 'yellow',
-                    EvaderRole.ESCAPED: 'cyan',
-                }.get(role, 'green')
-                
-                marker = '^' if role == EvaderRole.LEADER else 'v'
-                ax.plot(*pos, marker, color=color, markersize=10)
-                
-                # Trail
-                if frame > 0:
-                    trail = np.array(positions[:frame+1])
-                    ax.plot(trail[:, 0], trail[:, 1], '-', color=color, alpha=0.3, linewidth=1)
-        
-        ax.set_xlim(-R * 1.1, R * 1.1)
-        ax.set_ylim(-R * 1.1, R * 1.1)
-        ax.set_aspect('equal')
-        ax.set_title(f'Step: {frame}')
-        
-        return []
-    
-    num_frames = max(len(p) for p in trajectory_data['pursuer_positions'])
-    anim = animation.FuncAnimation(
-        fig, animate, init_func=init, frames=num_frames,
-        interval=1000/fps, blit=True
-    )
-    
-    if save_path:
-        anim.save(save_path, writer='pillow', fps=fps)
-        print(f"Animation saved to {save_path}")
-    else:
-        plt.show()
-    
-    plt.close(fig)
-
-
-def plot_trajectories(
-    config: MultiAgentConfig,
-    pursuer_model_path: Optional[str] = None,
-    evader_model_path: Optional[str] = None,
-    save_path: Optional[str] = None,
-) -> None:
-    """Create a static plot of all trajectories."""
-    
-    env = MultiAgentPursuitEnv(
-        config=config,
-        train_pursuers=pursuer_model_path is not None,
-        train_evaders=evader_model_path is not None,
-    )
-    
-    pursuer_model = PPO.load(pursuer_model_path) if pursuer_model_path else None
-    evader_model = PPO.load(evader_model_path) if evader_model_path else None
-    
-    obs, info = env.reset()
-    
-    pursuer_trajectories = [[] for _ in range(env.num_pursuers)]
-    evader_trajectories = [[] for _ in range(env.num_evaders)]
-    
-    done = False
-    while not done:
-        for i, p in enumerate(env.pursuers):
-            pursuer_trajectories[i].append(p.position.copy())
-        for i, e in enumerate(env.evaders):
-            evader_trajectories[i].append(e.position.copy())
-        
-        pursuer_actions = None
-        evader_actions = None
-        
-        if pursuer_model:
-            pursuer_obs = obs['pursuers'].flatten()
-            pursuer_actions, _ = pursuer_model.predict(pursuer_obs, deterministic=True)
-            pursuer_actions = pursuer_actions.reshape(env.num_pursuers, 2)
-        
-        if evader_model:
-            evader_obs = obs['evaders'].flatten()
-            evader_actions, _ = evader_model.predict(evader_obs, deterministic=True)
-            evader_actions = evader_actions.reshape(env.num_evaders, 3)
-        
-        obs, _, terminated, truncated, _ = env.step({
-            'pursuers': pursuer_actions,
-            'evaders': evader_actions,
-        })
-        done = terminated or truncated
-    
-    # Plot
-    fig, ax = plt.subplots(figsize=(12, 12))
-    R = config.arena.radius
-    
-    # Arena
-    arena = Circle((0, 0), R, fill=False, color='black', linewidth=2)
-    ax.add_patch(arena)
-    
-    # Stations
-    for station in env.stations:
-        s = Circle(station.position, config.station.station_radius, fill=True, color='blue', alpha=0.2)
-        ax.add_patch(s)
-        ax.plot(*station.position, 'bs', markersize=12)
-    
-    # Goal (use station radius as goal size in multi-agent setup)
-    goal = Circle(env.evader_goal, config.station.station_radius, fill=True, color='green', alpha=0.2)
-    ax.add_patch(goal)
-    ax.plot(*env.evader_goal, 'g*', markersize=20)
-    
-    # Pursuer trajectories
-    colors_p = plt.cm.Blues(np.linspace(0.4, 0.9, env.num_pursuers))
-    for i, traj in enumerate(pursuer_trajectories):
-        if traj:
-            traj = np.array(traj)
-            ax.plot(traj[:, 0], traj[:, 1], '-', color=colors_p[i], linewidth=2, label=f'Pursuer {i}')
-            ax.plot(*traj[0], 'o', color=colors_p[i], markersize=10)  # Start
-            ax.plot(*traj[-1], 's', color=colors_p[i], markersize=10)  # End
-    
-    # Evader trajectories
-    colors_e = plt.cm.Greens(np.linspace(0.4, 0.9, env.num_evaders))
-    for i, traj in enumerate(evader_trajectories):
-        if traj:
-            traj = np.array(traj)
-            ax.plot(traj[:, 0], traj[:, 1], '-', color=colors_e[i], linewidth=2, label=f'Evader {i}')
-            ax.plot(*traj[0], '^', color=colors_e[i], markersize=10)  # Start
-            ax.plot(*traj[-1], 'v', color=colors_e[i], markersize=10)  # End
-    
-    ax.set_xlim(-R * 1.1, R * 1.1)
-    ax.set_ylim(-R * 1.1, R * 1.1)
-    ax.set_aspect('equal')
-    ax.legend(loc='upper right')
-    ax.set_title('Multi-Agent Pursuit-Evasion Trajectories')
-    
-    if save_path:
-        plt.savefig(save_path, dpi=150, bbox_inches='tight')
-        print(f"Plot saved to {save_path}")
-    else:
-        plt.show()
-    
-    plt.close(fig)
-    env.close()
+def build_config(args) -> MultiAgentConfig:
+    config = get_quick_pursuer_training_config() if args.preset == "quick" else get_default_multi_config()
+    if args.num_stations is not None:
+        config.station.num_stations = args.num_stations
+    if args.num_evaders is not None:
+        config.evader.num_evaders = args.num_evaders
+    if args.arena_radius is not None:
+        config.arena.radius = args.arena_radius
+    return config
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Simulate multi-agent pursuit-evasion")
-    
-    parser.add_argument("--pursuer-model", type=str, default=None, help="Path to pursuer model")
-    parser.add_argument("--evader-model", type=str, default=None, help="Path to evader model")
-    parser.add_argument("--episodes", type=int, default=1, help="Number of episodes")
-    parser.add_argument("--no-render", action="store_true", help="Disable rendering")
-    parser.add_argument("--save-animation", type=str, default=None, help="Save animation to file")
-    parser.add_argument("--save-plot", type=str, default=None, help="Save trajectory plot to file")
-    
-    # Config overrides
-    parser.add_argument("--num-stations", type=int, default=2)
-    parser.add_argument("--num-evaders", type=int, default=3)
-    parser.add_argument("--arena-radius", type=float, default=50.0)
-    
+    parser = argparse.ArgumentParser(description="Multi-agent pursuit simulation, batch evaluation and recording")
+    parser.add_argument("--preset", choices=["default", "quick"], default="default",
+                        help="Scenario config; 'quick' matches the RL training preset")
+    parser.add_argument("--pursuer-model", type=str, default=None, help="PPO .zip for pursuers (else heuristic)")
+    parser.add_argument("--evader-model", type=str, default=None, help="PPO .zip for evaders (else heuristic)")
+    parser.add_argument("--episodes", type=int, default=1)
+    parser.add_argument("--no-render", action="store_true", help="Disable rendering (batch evaluation)")
+    parser.add_argument("--save-video", type=str, default=None, help="Record the episode to .gif or .mp4")
+    parser.add_argument("--fullscreen", action="store_true")
+    parser.add_argument("--delay", type=float, default=0.02, help="Extra delay between rendered frames (s)")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--max-steps", type=int, default=None, help="Stop an episode after N steps (smoke runs)")
+    # Overrides only apply when passed; otherwise the tuned config is used
+    parser.add_argument("--num-stations", type=int, default=None)
+    parser.add_argument("--num-evaders", type=int, default=None)
+    parser.add_argument("--arena-radius", type=float, default=None)
     args = parser.parse_args()
-    
-    config = get_default_multi_config()
-    config.station.num_stations = args.num_stations
-    config.evader.num_evaders = args.num_evaders
-    config.arena.radius = args.arena_radius
-    
-    if args.save_animation:
-        create_trajectory_animation(
-            config,
-            pursuer_model_path=args.pursuer_model,
-            evader_model_path=args.evader_model,
-            save_path=args.save_animation,
-        )
-    elif args.save_plot:
-        plot_trajectories(
-            config,
-            pursuer_model_path=args.pursuer_model,
-            evader_model_path=args.evader_model,
-            save_path=args.save_plot,
-        )
-    else:
-        sim = MultiAgentSimulator(
-            config,
-            pursuer_model_path=args.pursuer_model,
-            evader_model_path=args.evader_model,
-        )
-        
+
+    config = build_config(args)
+    sim = EliteMultiAgentSimulator(
+        config,
+        pursuer_model_path=args.pursuer_model,
+        evader_model_path=args.evader_model,
+        fullscreen=args.fullscreen,
+        record_video=args.save_video is not None,
+    )
+    try:
         if args.episodes == 1:
-            sim.run_episode(render=not args.no_render)
+            sim.run_episode(render=not args.no_render, render_delay=args.delay,
+                            save_video=args.save_video, seed=args.seed, max_steps=args.max_steps)
+            if not args.no_render and not args.save_video and not matplotlib.get_backend().lower().startswith('agg'):
+                plt.show()
         else:
-            sim.run_batch(args.episodes, render=not args.no_render)
-        
+            sim.run_batch(args.episodes, render=not args.no_render, seed=args.seed)
+    except KeyboardInterrupt:
+        print("\nStopped by user")
+    finally:
         sim.close()
 
 

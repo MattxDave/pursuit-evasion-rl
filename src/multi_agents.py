@@ -6,7 +6,7 @@ Station, Smart Pursuer, and Smart Evader classes for multi-agent pursuit-evasion
 
 import math
 import numpy as np
-from typing import Optional, Tuple, List, Dict, Any, Set
+from typing import Optional, Tuple, List, Dict, Any
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -86,12 +86,6 @@ class Station:
         if pursuer_id not in self.assigned_pursuers:
             self.assigned_pursuers.append(pursuer_id)
     
-    def remove_pursuer(self, pursuer_id: int):
-        """Remove pursuer from station assignment."""
-        if pursuer_id in self.assigned_pursuers:
-            self.assigned_pursuers.remove(pursuer_id)
-
-
 def spawn_stations(
     num_stations: int,
     arena_radius: float,
@@ -220,12 +214,11 @@ class SmartPursuer:
     state: PursuerState = PursuerState.GUARDING
     assigned_station: Optional[int] = None
     target_evader_id: Optional[int] = None
-    target_locked: bool = False  # Once locked, keep chasing same target
     partner_id: Optional[int] = None
-    
-    # Tracking
-    intercept_count: int = 0
-    time_away_from_station: float = 0.0
+
+    # Collision avoidance
+    collision_avoidance_weight: float = 2.0  # Weight for repulsion force
+    min_separation_distance: float = 2.0  # Minimum distance from other pursuers
     
     def scan_radar(
         self,
@@ -333,7 +326,6 @@ class SmartPursuer:
         """
         # Low battery - must return
         if self.battery < self.return_threshold and self.state != PursuerState.RECHARGING:
-            self.target_locked = False
             return 'return', None
         
         self.received_messages.clear()
@@ -471,6 +463,11 @@ class SmartPursuer:
         self.target_evader_id = best_target.evader_id
         return 'intercept', best_target.evader_id
     
+    def set_decision(self, state: PursuerState, target_id: Optional[int] = None):
+        """Apply a high-level decision (from decide_action or an RL policy)."""
+        self.state = state
+        self.target_evader_id = target_id if state == PursuerState.INTERCEPTING else None
+
     def compute_intercept_heading(
         self,
         target_pos: np.ndarray,
@@ -487,12 +484,43 @@ class SmartPursuer:
         
         return heading
     
+    def compute_collision_avoidance(
+        self,
+        pursuers: List['SmartPursuer'],
+    ) -> np.ndarray:
+        """
+        Compute repulsion force to avoid colliding with other pursuers.
+        
+        Returns:
+            Repulsion vector (normalized)
+        """
+        repulsion = np.zeros(2, dtype=np.float32)
+        
+        for other in pursuers:
+            if other.pursuer_id == self.pursuer_id:
+                continue
+            
+            diff = self.position - other.position
+            dist = np.linalg.norm(diff)
+            
+            # Only repel if too close
+            if dist < self.min_separation_distance and dist > 0.1:
+                # Stronger repulsion when closer
+                strength = (self.min_separation_distance - dist) / self.min_separation_distance
+                repulsion += (diff / dist) * strength
+        
+        if np.linalg.norm(repulsion) > 0:
+            repulsion = unit_vector(repulsion)
+        
+        return repulsion
+    
     def step(
         self,
         action: np.ndarray,
         target: Optional['SmartEvader'],
         station: Optional[Station],
         dt: float,
+        pursuers: Optional[List['SmartPursuer']] = None,
     ) -> np.ndarray:
         """
         Execute one step.
@@ -502,6 +530,7 @@ class SmartPursuer:
             target: Target evader (if intercepting)
             station: Assigned station (if returning/guarding)
             dt: Time step
+            pursuers: List of all pursuers for collision avoidance
         
         Returns:
             New position
@@ -545,7 +574,9 @@ class SmartPursuer:
                     radial_dir = self.heading
                 tangential = np.array([-radial_dir[1], radial_dir[0]], dtype=np.float32)
                 radial_error = dist - self.guard_patrol_radius
-                correction = -0.5 * radial_error * radial_dir
+                # radial_dir points at the station: outside the ring (error > 0) steer
+                # inward, inside it steer outward, so the pursuer settles on the ring.
+                correction = 0.5 * radial_error * radial_dir
                 patrol_vec = tangential + correction
                 if np.linalg.norm(patrol_vec) > 0.1:
                     base_heading = unit_vector(patrol_vec)
@@ -554,6 +585,16 @@ class SmartPursuer:
             else:
                 # Default: maintain heading
                 base_heading = self.heading
+        
+        # Apply collision avoidance if pursuers provided
+        if pursuers is not None and len(pursuers) > 1:
+            avoidance = self.compute_collision_avoidance(pursuers)
+            if np.linalg.norm(avoidance) > 0:
+                # Blend base heading with avoidance (stronger when closer)
+                blend_weight = min(0.5, self.collision_avoidance_weight / len(pursuers))
+                base_heading = unit_vector(
+                    (1 - blend_weight) * base_heading + blend_weight * avoidance
+                )
         
         # Apply nudge
         desired_heading = rotate_vector(base_heading, nudge)
@@ -572,23 +613,24 @@ class SmartPursuer:
         self.velocity = self.actual_speed * self.heading
         self.position = self.position + self.velocity * dt
         
-        # Battery drain
-        if self.state != PursuerState.RECHARGING:
+        # Check if at station for recharge (auto-detect)
+        at_station = False
+        if station is not None:
+            dist_to_station = np.linalg.norm(self.position - station.position)
+            at_station = dist_to_station < station.radius + 1.0
+        
+        # Battery management
+        if at_station:
+            # At station - recharge regardless of state
+            self.battery = min(self.battery_capacity, self.battery + self.battery_recharge_rate)
+            if self.battery < self.battery_capacity * 0.99:
+                self.state = PursuerState.RECHARGING
+        elif self.state != PursuerState.RECHARGING:
+            # Normal battery drain
             speed_ratio = self.actual_speed / self.max_speed
             drain = self.battery_drain_rate * (speed_ratio ** 2)
             self.battery = max(0.0, self.battery - drain)
-        else:
-            # Recharge at station
-            self.battery = min(self.battery_capacity, self.battery + self.battery_recharge_rate)
 
-        # Track time away from station for coordination
-        if station is not None:
-            dist_to_station = np.linalg.norm(self.position - station.position)
-            if dist_to_station > self.guard_patrol_radius + 1.0:
-                self.time_away_from_station += dt
-            else:
-                self.time_away_from_station = 0.0
-        
         return self.position
     
     def reset(
@@ -608,8 +650,6 @@ class SmartPursuer:
         self.target_evader_id = None
         self.radar_contacts.clear()
         self.received_messages.clear()
-        self.intercept_count = 0
-        self.time_away_from_station = 0.0
         self.actual_speed = 0.0
 
     @property
@@ -663,7 +703,7 @@ class SmartEvader:
     role: EvaderRole = EvaderRole.FOLLOWER  # Will be set to LEADER (attacker mode)
     is_captured: bool = False
     is_at_goal: bool = False
-    is_being_chased: bool = False  # True if a pursuer is locked onto us
+    chasing_pursuers: List[int] = field(default_factory=list)  # List of pursuer IDs chasing this evader
     
     # Flock
     flock_position_idx: int = 0  # Position in formation

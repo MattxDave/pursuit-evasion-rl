@@ -11,7 +11,6 @@ Usage:
     python train.py --timesteps 500000  # Custom timesteps
 """
 
-import os
 import sys
 import argparse
 from datetime import datetime

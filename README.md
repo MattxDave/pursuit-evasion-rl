@@ -1,304 +1,195 @@
-# Pursuit-Evasion Hybrid RL (Multi-Agent)
+# Pursuit-Evasion RL
 
-A modular reinforcement learning system for training autonomous pursuers and evaders in multi-agent pursuit-evasion scenarios.
+Reinforcement learning environments and simulators for single-agent and multi-agent pursuit-evasion experiments. The active focus is the multi-agent setting: guarded stations, coordinated pursuers, flocking evaders, self-play training, and robust curriculum runs.
 
-## 🎯 Features
+## Overview
 
-### Single-Agent Mode (Original)
-- **Classical Control**: Lead-intercept algorithm for optimal heading computation
-- **RL Enhancement**: Neural network learns speed control and heading refinements
-- Train a pursuer to intercept a moving evader
+- **Single-agent pipeline**: `train.py` and `simulate.py`
+- **Multi-agent pipeline**: `train_multi.py`, `train_robust.py`, `simulate_multi.py`, `simulate_clean.py`, and `live_simulation.py`
+- **Utility scripts**: `tools/` contains dashboards, validation helpers, and GitHub packaging helpers
+- **Core environment code**: `src/`
+- **Generated artifacts**: `logs/` and `models/`
 
-### Multi-Agent Mode (NEW)
-- **Multiple Stations**: Scattered across the arena, each guarded by 2 pursuers
-- **Smart Pursuers**: Radar detection, inter-pursuer communication, state machine (Guard/Intercept/Return/Recharge)
-- **Smart Evaders**: RL-controlled evasion, flock formation (wedge/line/diamond), decoy sacrifice behavior
-- **Coordination**: Pursuers decide when both should intercept vs. one stays on guard
-- **Communication**: Threat broadcasting between pursuers, flock coordination between evaders
+## Repository Layout
 
-## 📁 Project Structure
-
-```
-pursuit_hybrid/
-├── train.py              # Single-agent training
-├── train_multi.py        # Multi-agent training (NEW)
-├── simulate.py           # Single-agent visualization
-├── simulate_multi.py     # Multi-agent visualization (NEW)
+```text
+pur/
 ├── src/
-│   ├── __init__.py
-│   ├── config.py         # Single-agent config
-│   ├── multi_config.py   # Multi-agent config (NEW)
-│   ├── environment.py    # Single-agent environment
-│   ├── multi_environment.py  # Multi-agent environment (NEW)
-│   ├── agents.py         # Original Pursuer/Evader
-│   ├── multi_agents.py   # Station, SmartPursuer, SmartEvader, FlockController (NEW)
-│   ├── geometry.py       # Lead intercept, pure pursuit
-│   └── rewards.py        # Reward calculation
-├── logs/                 # Training logs & tensorboard
-└── models/               # Saved model checkpoints
+│   ├── agents.py
+│   ├── config.py
+│   ├── debug_episode.py
+│   ├── environment.py
+│   ├── geometry.py
+│   ├── multi_agents.py
+│   ├── multi_config.py
+│   ├── multi_environment.py
+│   └── rewards.py
+├── tools/
+│   ├── check_multi_env.py
+│   ├── setup_github.sh
+│   ├── training_dashboard.py
+│   └── visualize_multi_run.py
+├── train.py
+├── train_multi.py
+├── train_robust.py
+├── simulate.py
+├── simulate_multi.py
+├── simulate_clean.py
+├── live_simulation.py
+├── compare_hybrid_vs_classical.py
+├── test_logic.py
+├── requirements.txt
+├── Dockerfile
+├── docker-compose.yml
+└── README.md
 ```
 
-## 🚀 Quick Start
-
-### 1. Install Dependencies
+## Local Setup
 
 ```bash
-pip install stable-baselines3 gymnasium numpy matplotlib pyyaml
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-### 2. Train a Model
+## Common Workflows
+
+### Multi-Agent Training
 
 ```bash
-# Default training (1M steps)
-python train.py
+# Shortest reasonable pursuer run (RL-chosen modes, ~1.5M steps, ~12 min on an M2 Pro)
+python train_multi.py --mode pursuers --preset quick --name mode_rl_v1
 
-# Quick test run (100K steps)
-python train.py --preset fast
-
-# Full training (3M steps)
-python train.py --preset full
-
-# Custom training
-python train.py --timesteps 500000 --n-envs 16
+# Longer runs / self-play
+python train_multi.py --mode alternating --timesteps 1000000 --n-envs 12
+python train_robust.py --timesteps 1000000 --n-envs 8
 ```
 
-### 3. Visualize Results
+CLI overrides such as `--arena-radius` only apply when passed; otherwise the
+tuned values in `src/multi_config.py` are used.
+
+### Simulation
+
+Both simulators share one renderer (`src/tactical_viz.py`), styled as a tactical operations display:
+slate background, thin track symbols per pursuer mode (guard: hollow circle, chase: circle with core dot and
+heading leader, return: hollow diamond, recharge: dashed circle), a pulse and tag on every mode or target
+change, thin arrowed links from chasing pursuers to the claimed evader with a bracket track box and the
+claimants listed beside it, short mode-coloured trails, an auto-framing camera with an inset minimap,
+a stats overlay, an event log, and one legend. The single alert colour is reserved for captures,
+redirects and station attack/loss. Pass `auto_frame=False` to `TacticalRenderer` for a fixed full-arena view.
 
 ```bash
-# Run simulation with trained model
-python simulate.py
+# Live demo (heuristic pursuers, tuned default scenario)
+python live_simulation.py --speed 1.5 --fullscreen
 
-# Specific evader speed
-python simulate.py --evader-speed 4.0
+# Live demo with a trained pursuer policy, on the scenario it was trained on
+python live_simulation.py --preset quick --pursuer-model models/<run>/best/best_model.zip
 
-# Save video
-python simulate.py --save-video pursuit.mp4
+# Record a backup clip (GIF needs nothing extra; MP4 needs ffmpeg on PATH)
+python simulate_multi.py --preset quick --seed 3 --save-video demo.gif
 
-# Benchmark performance
-python simulate.py --benchmark
+# Batch evaluation without rendering
+python simulate_multi.py --preset quick --episodes 10 --no-render
+
+# Headless smoke render (CI / quick check)
+MPLBACKEND=Agg python live_simulation.py --max-steps 100 --snapshot frame.png
 ```
 
----
+Scenario overrides such as `--arena-radius` only apply when passed.
 
-## 🆕 Multi-Agent Mode
-
-### Train Multi-Agent
+### Utilities
 
 ```bash
-# Train pursuer team (evaders use heuristics)
-python train_multi.py --mode pursuers --timesteps 1000000 --n-envs 8
-
-# Train evader flock (pursuers use heuristics)  
-python train_multi.py --mode evaders --timesteps 1000000 --n-envs 8
-
-# Self-play: alternating training
-python train_multi.py --mode alternating --timesteps 2000000
-
-# Custom scenario
-python train_multi.py --mode pursuers \
-    --num-stations 3 \
-    --num-evaders 5 \
-    --radar-range 20 \
-    --arena-radius 60
+python tools/training_dashboard.py --help
+python tools/visualize_multi_run.py --help
+python tools/check_multi_env.py
+python tools/action_histogram.py --run-prefix mode_rl_v3   # which modes a trained pursuer policy picks
+python tools/reward_trace.py --policies return threat      # per-term reward a behaviour actually earns
+./tools/setup_github.sh
 ```
 
-### Simulate Multi-Agent
+### Validation
 
 ```bash
-# Run with heuristic agents
-python simulate_multi.py
-
-# Run with trained pursuer model
-python simulate_multi.py --pursuer-model models/pursuers_xxx/best/best_model.zip
-
-# Run with both trained models
-python simulate_multi.py \
-    --pursuer-model models/pursuers_xxx/best/best_model.zip \
-    --evader-model models/evaders_xxx/best/best_model.zip
-
-# Run batch evaluation
-python simulate_multi.py --episodes 50 --no-render
-
-# Save animation
-python simulate_multi.py --save-animation episode.gif
-
-# Save trajectory plot
-python simulate_multi.py --save-plot trajectories.png
+python test_logic.py
 ```
 
-### Multi-Agent System Design
+## Multi-Agent Notes
 
-#### Stations
-- 2 stations (configurable) randomly placed on the arena
-- Each station is guarded by 2 pursuers
-- Pursuers return to stations to recharge
+- **Stations**: each station is guarded by assigned pursuers and can be captured by evaders after sustained pressure.
+- **Pursuers**: use a guard / intercept / return / recharge state machine with radar and partner coordination.
+- **Pursuer decision mode** (`PursuerConfig.decision_mode`, or `--decision-mode` on `train_multi.py`):
+  - `rl` (default): the policy picks the mode each step. Action per pursuer is
+    `MultiDiscrete([5, 5])` = `[mode, nudge_bin]`, where mode is guard / return /
+    chase nearest / chase 2nd nearest / chase 3rd nearest (same order as the
+    observation's nearest-evader slots). An empty chase slot falls back to guard.
+    Low battery forces a return unless `hard_battery_override` is off.
+  - `heuristic`: the legacy path. `decide_action()` picks the mode and the policy
+    action is the original `Box` `[throttle, nudge]`.
+  - Whenever pursuers are not being trained (simulators, evader training), `decide_action()` is used regardless.
+  - **Claim arbitration** (`claim_arbitration`, default on, RL decisions only): after the policy's decisions, several pursuers
+    may chase the same evader, unless that leaves a threatening evader (within `intercept_priority_distance` of an
+    active station) with no claim. Then the weaker claimant (farther away, ties by id) is redirected to it, but only
+    if that evader is within `claim_redirect_range` (30 m) of the pursuer. Otherwise the overlap stands.
+    `info['pursuer_redirects']` counts redirects per step. The pass never runs when `decide_action()` made the
+    decision (heuristic mode, or any step without pursuer actions), because it undercuts that state machine's hunt tactic.
+  - The pursuer observation is 28 features (own-state one-hot and station capture progress were added).
+    Models saved before this change do not load against the new spaces.
+- **Evaders**: operate as a flock with leader / follower / decoy roles and goal-seeking pressure toward stations.
+- **Training modes**:
+  - `train_multi.py` runs straightforward self-play or side-specific training.
+  - `train_robust.py` adds curriculum learning and domain randomization.
 
-#### Pursuers (Guard Team)
-- **Radar System**: Detects evaders within range (default 15m)
-- **State Machine**:
-  - `GUARDING`: At station, scanning for threats
-  - `INTERCEPTING`: Chasing detected evader
-  - `RETURNING`: Going back to station
-  - `RECHARGING`: At station, restoring battery
-- **Communication**: Broadcast threats to partner
-- **Coordination**: Decide if one or both should intercept
+## Docker
 
-#### Evaders (Flock)
-- **RL-Controlled**: Each evader has own policy for evasion/goal-seeking
-- **Formation**: Wedge, line, or diamond formation
-- **Roles**:
-  - `LEADER`: Front of formation, sets direction
-  - `FOLLOWER`: Maintains formation
-  - `DECOY`: Sacrifices to draw pursuers away
-- **Communication**: Share detected threats with flock
-- **Goal**: Reach the goal area on opposite side of arena
+The repo includes a Docker setup for reproducible training and sharing. The image excludes bulky outputs like `models/`, `logs/`, and virtual environments through `.dockerignore`.
 
-## Configuration
-
-### Training Presets
-
-| Preset | Timesteps | Envs | Description |
-|--------|-----------|------|-------------|
-| `fast` | 100K | 4 | Quick testing |
-| `default` | 1M | 8 | Standard training |
-| `full` | 3M | 16 | Best performance |
-
-### Environment Parameters
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `radius` | 25.0 | Arena radius (meters) |
-| `capture_radius` | 0.5 | Distance to catch evader |
-| `pursuer_max_speed` | 3.0 | Pursuer max speed (m/s) |
-| `evader_min_speed` | 0.6 | Evader min speed (m/s) |
-| `evader_max_speed` | 5.0 | Evader max speed (m/s) |
-| `heading_nudge_deg` | 15.0 | Max RL heading adjustment (±°) |
-
-### Reward Structure
-
-| Event | Reward |
-|-------|--------|
-| Capture | +15 |
-| Evader escapes | -10 |
-| Evader reaches goal | -12 |
-| Timeout | -5 |
-| Closing distance | +1.0 × Δdist |
-
-##  How It Works
-
-### Hybrid Architecture
-
-1. **Classical Base**: Lead-intercept algorithm computes optimal heading to intercept moving target
-2. **RL Control**: PPO learns:
-   - **Throttle**: Speed as fraction of max (0.5 - 1.0)
-   - **Heading Nudge**: Small angular adjustments (±15°)
-
-### Observation Space (8D)
-
-```
-[rel_x, rel_y, evader_vx, evader_vy, dist_to_goal, goal_dir_x, goal_dir_y, speed_ratio]
-```
-
-### Action Space (2D)
-
-```
-[throttle, heading_nudge]
-```
-
-### Curriculum Learning
-
-Training automatically increases difficulty:
-- **Start**: 80% slow evaders (0.6-2.0 m/s)
-- **End**: 90% fast evaders (3.0-5.0 m/s)
-
-## 📊 Expected Performance
-
-After training with `default` preset:
-
-| Evader Speed | Capture Rate |
-|--------------|--------------|
-| 1.0 m/s | ~99% |
-| 2.0 m/s | ~95% |
-| 3.0 m/s | ~80% |
-| 4.0 m/s | ~50% |
-| 5.0 m/s | ~25% |
-
-*Note: Capture becomes geometrically harder when evader exceeds pursuer speed (3.0 m/s)*
-
-## 🔧 Development
-
-### Module Overview
-
-- **`config.py`**: Dataclass-based configuration with presets
-- **`geometry.py`**: Mathematical functions (lead intercept, pure pursuit)
-- **`agents.py`**: Agent state and dynamics
-- **`rewards.py`**: Modular reward computation
-- **`environment.py`**: Gymnasium-compatible environment
-
-### Extending
-
-```python
-from src import PursuitEnv, Config
-
-# Custom configuration
-config = Config()
-config.env.pursuer_max_speed = 4.0
-config.rewards.capture = 20.0
-
-# Create environment
-env = PursuitEnv(config=config)
-```
-
-##  References
-
-- Lead Intercept: Classical missile guidance
-- PPO: [Schulman et al., 2017](https://arxiv.org/abs/1707.06347)
-- Stable-Baselines3: [Documentation](https://stable-baselines3.readthedocs.io/)
-
-## 🐳 Docker
-
-### Build Image
+### Build
 
 ```bash
 docker build -t pursuit-evasion-rl .
 ```
 
-### Run Training
+### Run Robust Training
 
 ```bash
-# Quick training in container
-docker run -v $(pwd)/models:/app/models -v $(pwd)/logs:/app/logs \
-    pursuit-evasion-rl python train.py --timesteps 500000 --n-envs 8 --name docker_run
-
-# Or use docker-compose
-docker-compose up train
+docker run --rm \
+  -v "$PWD/models:/app/models" \
+  -v "$PWD/logs:/app/logs" \
+  pursuit-evasion-rl \
+  python train_robust.py --timesteps 1000000 --n-envs 8
 ```
 
-### Run Evaluation
+### Run Alternating Self-Play
 
 ```bash
-# Compare hybrid vs classical controller
-docker run -v $(pwd)/models:/app/models -v $(pwd)/eval_comparison:/app/eval_comparison \
-    pursuit-evasion-rl python compare_hybrid_vs_classical.py \
-    --model models/docker_run/best/best_model.zip \
-    --episodes 50 --evader-speed 5.0 --no-plot
+docker run --rm \
+  -v "$PWD/models:/app/models" \
+  -v "$PWD/logs:/app/logs" \
+  pursuit-evasion-rl \
+  python train_multi.py --mode alternating --timesteps 1000000 --n-envs 8
 ```
 
-### Development Shell
+### Docker Compose
 
 ```bash
-# Interactive shell with source mounted
-docker-compose run dev
-
-# Or directly
-docker run -it -v $(pwd):/app pursuit-evasion-rl /bin/bash
+docker compose up train-robust
+docker compose run --rm test
+docker compose run --rm dev
 ```
 
-### Docker Compose Services
+## Preparing a Shareable Copy
 
-| Service | Description |
-|---------|-------------|
-| `train` | Run full training (1M steps) |
-| `evaluate` | Compare hybrid vs classical |
-| `dev` | Interactive development shell |
+If you are sending this project through Google Drive, keep the shared folder focused on source and config files.
+
+- **Include**: `src/`, top-level training and simulation scripts, `tools/`, `requirements.txt`, `Dockerfile`, `docker-compose.yml`, and `README.md`
+- **Exclude unless needed**: `.venv/`, `__pycache__/`, `logs/`, `models/`, generated videos, and other large outputs
+- **Optional**: include one small example model directory only if the recipient needs a ready-to-run demo
+
+## Notes
+- `logs/` and `models/` are runtime outputs, not source.
+- Dockerized simulation with GUI requires host display setup; training and tests are the cleanest containerized workflows.
+- `test_logic.py` is the quickest sanity check before sharing or building the image.
+
+
 

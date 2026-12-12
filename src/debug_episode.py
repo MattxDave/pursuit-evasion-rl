@@ -62,8 +62,8 @@ def main():
         obs, rewards, terminated, truncated, info = env.step(dummy_action)
         
         active_evaders = [e for e in env.evaders if not e.is_captured and not e.is_at_goal]
-        chased = [e for e in active_evaders if e.is_being_chased]
-        free = [e for e in active_evaders if not e.is_being_chased]
+        chased = [e for e in active_evaders if e.chasing_pursuers]
+        free = [e for e in active_evaders if not e.chasing_pursuers]
         
         print(f"\nStep {step+1}:")
         print(f"  Active evaders: {len(active_evaders)}, Chased: {len(chased)}, Free: {len(free)}")
@@ -72,7 +72,8 @@ def main():
             dist_to_goal = np.linalg.norm(e.goal - e.position)
             min_pursuer_dist = min(np.linalg.norm(p.position - e.position) for p in env.pursuers)
             detected = len(e.detected_pursuers)
-            print(f"  Evader {e.evader_id}: goal_dist={dist_to_goal:.1f}, pursuer_dist={min_pursuer_dist:.1f}, detected={detected}, chased={e.is_being_chased}")
+            chase_count = len(e.chasing_pursuers)
+            print(f"  Evader {e.evader_id}: goal_dist={dist_to_goal:.1f}, pursuer_dist={min_pursuer_dist:.1f}, detected={detected}, chased_by={chase_count}")
         
         for p in env.pursuers:
             if p.target_evader_id is not None:

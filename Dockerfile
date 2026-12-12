@@ -1,5 +1,4 @@
-# Pursuit-Evasion Hybrid RL Docker Image
-# ======================================
+# Pursuit-Evasion RL Docker Image
 
 FROM python:3.11-slim
 
@@ -24,14 +23,11 @@ COPY requirements.txt .
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy source code
-COPY src/ ./src/
-COPY train.py .
-COPY simulate.py .
-COPY compare_hybrid_vs_classical.py .
+# Copy project files
+COPY . .
 
-# Create directories for models and logs
+# Create runtime directories
 RUN mkdir -p models logs eval_comparison
 
-# Default command - show help
-CMD ["python", "train.py", "--help"]
+# Default command - show robust training help
+CMD ["python", "train_robust.py", "--help"]

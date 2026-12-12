@@ -58,7 +58,12 @@ viz_output/
 *.ipynb
 
 # Docker
-.dockerignore
+
 
 # OS
 Thumbs.db
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

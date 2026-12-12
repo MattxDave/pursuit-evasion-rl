@@ -4,7 +4,6 @@ Reward Calculation
 Modular reward computation for the pursuit-evasion task.
 """
 
-import numpy as np
 from typing import Dict, Tuple
 from dataclasses import dataclass
 
@@ -104,20 +103,3 @@ class RewardCalculator:
         return total, breakdown
 
 
-def compute_simple_reward(
-    prev_dist: float,
-    curr_dist: float,
-    captured: bool,
-    escaped: bool,
-    timeout: bool,
-) -> float:
-    """Simple reward function for quick testing."""
-    if captured:
-        return 10.0
-    if escaped:
-        return -10.0
-    if timeout:
-        return -5.0
-    
-    # Distance closing
-    return (prev_dist - curr_dist) * 1.0

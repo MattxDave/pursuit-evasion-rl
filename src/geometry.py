@@ -20,14 +20,6 @@ def normalize_angle(angle: float) -> float:
     return angle
 
 
-def angle_between(v1: np.ndarray, v2: np.ndarray) -> float:
-    """Signed angle from v1 to v2."""
-    return math.atan2(
-        v1[0] * v2[1] - v1[1] * v2[0],
-        v1[0] * v2[0] + v1[1] * v2[1]
-    )
-
-
 def rotate_vector(v: np.ndarray, angle: float) -> np.ndarray:
     """Rotate 2D vector by angle (radians)."""
     c, s = math.cos(angle), math.sin(angle)
@@ -140,29 +132,6 @@ def lead_intercept(
     return heading, t_intercept, True
 
 
-def compute_closing_rate(
-    pursuer_pos: np.ndarray,
-    pursuer_vel: np.ndarray,
-    target_pos: np.ndarray,
-    target_vel: np.ndarray,
-) -> float:
-    """
-    Compute rate at which distance is changing.
-    
-    Negative = closing (good for pursuer)
-    Positive = opening (bad for pursuer)
-    """
-    r = target_pos - pursuer_pos
-    r_norm = np.linalg.norm(r)
-    if r_norm < EPS:
-        return 0.0
-    
-    r_hat = r / r_norm
-    relative_vel = target_vel - pursuer_vel
-    
-    return float(np.dot(relative_vel, r_hat))
-
-
 def random_point_in_circle(radius: float, rng: np.random.Generator = None) -> np.ndarray:
     """Generate random point uniformly distributed in circle."""
     if rng is None:
@@ -175,10 +144,3 @@ def random_point_in_circle(radius: float, rng: np.random.Generator = None) -> np
     return np.array([r * math.cos(theta), r * math.sin(theta)], dtype=np.float32)
 
 
-def random_point_on_circle(radius: float, rng: np.random.Generator = None) -> np.ndarray:
-    """Generate random point on circle boundary."""
-    if rng is None:
-        rng = np.random.default_rng()
-    
-    theta = 2.0 * math.pi * float(rng.random())
-    return np.array([radius * math.cos(theta), radius * math.sin(theta)], dtype=np.float32)

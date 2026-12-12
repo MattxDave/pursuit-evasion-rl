@@ -5,7 +5,7 @@ Centralized configuration for training, environment, and rewards.
 """
 
 from dataclasses import dataclass, field, asdict
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 import json
 import yaml
 from pathlib import Path

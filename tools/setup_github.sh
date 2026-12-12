@@ -1,6 +1,9 @@
 #!/bin/bash
 # Setup script for pushing to GitHub
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 echo "🚀 Pursuit-Evasion RL - GitHub Setup"
 echo "====================================="
 echo ""
@@ -34,7 +37,7 @@ echo "   → DO NOT initialize with README, .gitignore, or license"
 echo ""
 echo "2. After creating the repository on GitHub, run these commands:"
 echo ""
-echo "   cd /Users/Matthew/Uarc\(PE\)/pursuit_hybrid_expanded_20251214"
+echo "   cd $REPO_ROOT"
 echo "   git remote add origin https://github.com/$github_username/$repo_name.git"
 echo "   git branch -M main"
 echo "   git push -u origin main"

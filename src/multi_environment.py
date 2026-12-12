@@ -9,8 +9,6 @@ import numpy as np
 from collections import deque
 from typing import Dict, Any, Tuple, Optional, List
 
-from matplotlib.patches import Wedge
-
 import gymnasium as gym
 from gymnasium import spaces
 
@@ -21,7 +19,18 @@ from .multi_agents import (
     SmartEvader, EvaderRole,
     FlockController,
 )
-from .geometry import random_point_in_circle, unit_vector
+from .geometry import unit_vector
+
+
+# ===== Pursuer RL decision encoding (decision_mode == "rl") =====
+# Per-pursuer action is MultiDiscrete([5, 5]): [mode, nudge_bin]
+PURSUER_MODE_GUARD = 0
+PURSUER_MODE_RETURN = 1
+PURSUER_MODE_CHASE_FIRST = 2          # 2, 3, 4 = chase nearest / 2nd / 3rd evader (obs order)
+PURSUER_NUM_MODES = 5
+PURSUER_NUDGE_BINS = np.linspace(-1.0, 1.0, 5, dtype=np.float32)  # scaled by 0.5 rad in step()
+PURSUER_NUM_NUDGE_BINS = len(PURSUER_NUDGE_BINS)
+PURSUER_MODE_NAMES = ("guard", "return", "chase_1", "chase_2", "chase_3")
 
 
 class MultiAgentPursuitEnv(gym.Env):
@@ -83,9 +92,19 @@ class MultiAgentPursuitEnv(gym.Env):
         # [px, py, heading_x, heading_y, speed, battery] + 
         # [nearest 3 evaders: rel_x, rel_y, vx, vy] * 3 +
         # [partner: rel_x, rel_y, state] +
-        # [station: rel_x, rel_y]
-        # Total: 6 + 12 + 3 + 2 = 23
-        pursuer_obs_dim = 23
+        # [station: rel_x, rel_y] +
+        # [own state one-hot: guarding, intercepting, returning, recharging] +
+        # [own station capture_progress]
+        # Total: 6 + 12 + 3 + 2 + 4 + 1 = 28
+        pursuer_obs_dim = 28
+        
+        # Pursuer decision mode: "rl" = policy chooses guard/return/chase,
+        # "heuristic" = decide_action() state machine with [throttle, nudge] Box actions
+        self.pursuer_decision_mode = self.pursuer_cfg.decision_mode
+        if self.pursuer_decision_mode not in ("rl", "heuristic"):
+            raise ValueError(
+                f"pursuer.decision_mode must be 'rl' or 'heuristic', got {self.pursuer_decision_mode!r}"
+            )
         
         # Evader observation (enhanced for smarter RL):
         # [px, py, heading_x, heading_y, speed] = 5
@@ -109,11 +128,18 @@ class MultiAgentPursuitEnv(gym.Env):
             dtype=np.float32,
         )
         
-        self.pursuer_action_space = spaces.Box(
-            low=np.array([0.0, -1.0], dtype=np.float32),
-            high=np.array([1.0, 1.0], dtype=np.float32),
-            dtype=np.float32,
-        )
+        if self.pursuer_decision_mode == "rl":
+            # [mode, nudge_bin] — see PURSUER_MODE_* constants
+            self.pursuer_action_space = spaces.MultiDiscrete(
+                [PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS]
+            )
+        else:
+            # [throttle, heading_nudge]
+            self.pursuer_action_space = spaces.Box(
+                low=np.array([0.0, -1.0], dtype=np.float32),
+                high=np.array([1.0, 1.0], dtype=np.float32),
+                dtype=np.float32,
+            )
         
         # Evader spaces
         self.evader_observation_space = spaces.Box(
@@ -146,12 +172,18 @@ class MultiAgentPursuitEnv(gym.Env):
             ),
         })
         
-        self.action_space = spaces.Dict({
-            'pursuers': spaces.Box(
+        if self.pursuer_decision_mode == "rl":
+            pursuers_action_space = spaces.MultiDiscrete(
+                np.tile([PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS], (self.num_pursuers, 1))
+            )
+        else:
+            pursuers_action_space = spaces.Box(
                 low=np.tile([0.0, -1.0], (self.num_pursuers, 1)),
                 high=np.tile([1.0, 1.0], (self.num_pursuers, 1)),
                 dtype=np.float32
-            ),
+            )
+        self.action_space = spaces.Dict({
+            'pursuers': pursuers_action_space,
             'evaders': spaces.Box(
                 low=np.tile([0.0, -1.0, 0.0], (self.num_evaders, 1)),
                 high=np.tile([1.0, 1.0, 1.0], (self.num_evaders, 1)),
@@ -169,6 +201,12 @@ class MultiAgentPursuitEnv(gym.Env):
         self.step_count = 0
         self.current_time = 0.0
         self.evader_goal: Optional[np.ndarray] = None
+        # Raw policy mode per pursuer this step (rl mode only; -1 = policy did not decide)
+        self._last_policy_modes = np.full(self.num_pursuers, -1, dtype=np.int64)
+        # Radar detection bonus is one-shot per (pursuer, evader) per episode:
+        # evaders each pursuer has already been paid for, and this step's new contacts.
+        self._radar_rewarded: List[set] = [set() for _ in range(self.num_pursuers)]
+        self._new_radar_contacts = np.zeros(self.num_pursuers, dtype=np.int64)
         
         # Rendering
         self._fig = None
@@ -266,6 +304,18 @@ class MultiAgentPursuitEnv(gym.Env):
             formation_spacing=self.flock_cfg.formation_spacing,
         )
     
+    def _nearest_evaders(self, pursuer: SmartPursuer) -> List[SmartEvader]:
+        """
+        Active (non-captured) evaders sorted by distance to this pursuer.
+        
+        Single source of truth for the "nearest 3" ordering used by both the
+        pursuer observation and the RL chase_1/2/3 action decode, so the policy
+        always targets the evader it saw in that observation slot.
+        """
+        active = [e for e in self.evaders if not e.is_captured]
+        active.sort(key=lambda e: np.linalg.norm(e.position - pursuer.position))
+        return active
+    
     def _get_pursuer_observation(self, pursuer: SmartPursuer) -> np.ndarray:
         """Compute observation for a single pursuer."""
         obs = []
@@ -277,13 +327,11 @@ class MultiAgentPursuitEnv(gym.Env):
         obs.append(pursuer.battery / pursuer.battery_capacity)
         
         # Nearest 3 evaders (12)
-        active_evaders = [e for e in self.evaders if not e.is_captured]
-        evader_dists = [(e, np.linalg.norm(e.position - pursuer.position)) for e in active_evaders]
-        evader_dists.sort(key=lambda x: x[1])
+        nearest = self._nearest_evaders(pursuer)
         
         for i in range(3):
-            if i < len(evader_dists):
-                evader = evader_dists[i][0]
+            if i < len(nearest):
+                evader = nearest[i]
                 rel_pos = (evader.position - pursuer.position) / self.arena_cfg.radius
                 rel_vel = evader.velocity / self.evader_cfg.max_speed
                 obs.extend(rel_pos)
@@ -301,12 +349,20 @@ class MultiAgentPursuitEnv(gym.Env):
             obs.extend([0.0, 0.0, 0.0])
         
         # Station info (2)
-        if pursuer.assigned_station is not None:
-            station = self.stations[pursuer.assigned_station]
+        station = self.stations[pursuer.assigned_station] if pursuer.assigned_station is not None else None
+        if station is not None:
             rel_pos = (station.position - pursuer.position) / self.arena_cfg.radius
             obs.extend(rel_pos)
         else:
             obs.extend([0.0, 0.0])
+        
+        # Own state one-hot (4) — needed for the policy to reason about mode switches
+        state_onehot = [0.0] * len(PursuerState)
+        state_onehot[pursuer.state.value - 1] = 1.0
+        obs.extend(state_onehot)
+        
+        # Own station under attack? (1)
+        obs.append(station.capture_progress if station is not None else 0.0)
         
         return np.array(obs, dtype=np.float32)
     
@@ -378,9 +434,11 @@ class MultiAgentPursuitEnv(gym.Env):
         # Threat level: how many pursuers in detection range and how close
         pursuers_in_range = sum(1 for p, d in pursuer_dists if d < self.pursuer_cfg.radar_range)
         threat_level = min(1.0, pursuers_in_range / 2.0)
-        # Boost threat if being chased (encodes is_being_chased into existing field)
-        if evader.is_being_chased:
-            threat_level = max(threat_level, 0.8)  # High threat when locked on
+        # Boost threat if being chased (encodes chase count into threat level)
+        if evader.chasing_pursuers:
+            # More pursuers chasing = higher threat (0.5 to 1.0)
+            chase_factor = min(len(evader.chasing_pursuers) / 3.0, 1.0)
+            threat_level = max(threat_level, 0.5 + 0.5 * chase_factor)
         
         nearest_pursuer_dist = pursuer_dists[0][1] / self.arena_cfg.radius if pursuer_dists else 1.0
         
@@ -437,12 +495,10 @@ class MultiAgentPursuitEnv(gym.Env):
         
         # Check for nearby pursuers
         min_pursuer_dist = float('inf')
-        closest_pursuer = None
         for p in self.pursuers:
             dist = np.linalg.norm(p.position - evader.position)
             if dist < min_pursuer_dist:
                 min_pursuer_dist = dist
-                closest_pursuer = p
         
         # If pursuer is close, add strong evasion
         if min_pursuer_dist < 12:
@@ -469,29 +525,146 @@ class MultiAgentPursuitEnv(gym.Env):
             )
             
             if action_type == 'guard':
-                pursuer.state = PursuerState.GUARDING
-                pursuer.target_evader_id = None
+                pursuer.set_decision(PursuerState.GUARDING)
             elif action_type == 'intercept':
-                pursuer.state = PursuerState.INTERCEPTING
-                pursuer.target_evader_id = target_id
-                
-                # MARK THE EVADER AS BEING CHASED
-                target_evader = next((e for e in self.evaders if e.evader_id == target_id), None)
-                if target_evader:
-                    target_evader.is_being_chased = True
-                
-                # Broadcast threat to partner
-                if target_id in pursuer.radar_contacts:
-                    pursuer.broadcast_threat(
-                        pursuer.radar_contacts[target_id],
-                        self.pursuers
-                    )
+                self._commit_intercept(pursuer, target_id)
             elif action_type == 'return':
-                pursuer.state = PursuerState.RETURNING
-                pursuer.target_evader_id = None
+                pursuer.set_decision(PursuerState.RETURNING)
             elif action_type == 'recharge':
-                pursuer.state = PursuerState.RECHARGING
-                pursuer.target_evader_id = None
+                pursuer.set_decision(PursuerState.RECHARGING)
+    
+    def _commit_intercept(self, pursuer: SmartPursuer, target_id: int):
+        """Set INTERCEPTING on a pursuer, mark the evader as chased, broadcast the threat."""
+        pursuer.set_decision(PursuerState.INTERCEPTING, target_id)
+        
+        # MARK THE EVADER AS BEING CHASED
+        target_evader = next((e for e in self.evaders if e.evader_id == target_id), None)
+        if target_evader and pursuer.pursuer_id not in target_evader.chasing_pursuers:
+            target_evader.chasing_pursuers.append(pursuer.pursuer_id)
+        
+        # Broadcast threat to partner
+        if target_id in pursuer.radar_contacts:
+            pursuer.broadcast_threat(pursuer.radar_contacts[target_id], self.pursuers)
+    
+    def _threatening_evaders(self) -> List[SmartEvader]:
+        """Active evaders within intercept_priority_distance of any active station."""
+        active_stations = [st for st in self.stations if st.is_active]
+        if not active_stations:
+            return []
+        limit = self.pursuer_cfg.intercept_priority_distance
+        threats = []
+        for e in self.evaders:
+            if e.is_captured or e.is_at_goal:
+                continue
+            if min(np.linalg.norm(st.position - e.position) for st in active_stations) < limit:
+                threats.append(e)
+        return threats
+    
+    def _arbitrate_pursuer_claims(self) -> int:
+        """
+        Post-decision coordination rule (RL decision path only; see step()).
+        
+        Multiple pursuers may chase the same evader (pincer / overwhelm). A
+        weaker claimant is redirected only if BOTH hold:
+          (a) its target already has a stronger claim (closer pursuer; ties by
+              lower pursuer id) from another pursuer, and
+          (b) some threatening evader has no claim at all and lies within
+              claim_redirect_range of this pursuer.
+        Otherwise the original choice stands. Returns the number of redirects.
+        """
+        # Claims: evader_id -> claimants sorted strongest first
+        claims: Dict[int, List[SmartPursuer]] = {}
+        for p in self.pursuers:
+            if p.state == PursuerState.INTERCEPTING and p.target_evader_id is not None:
+                claims.setdefault(p.target_evader_id, []).append(p)
+        
+        evader_by_id = {e.evader_id: e for e in self.evaders}
+        for eid, claimants in claims.items():
+            target = evader_by_id[eid]
+            claimants.sort(key=lambda p: (np.linalg.norm(p.position - target.position), p.pursuer_id))
+        
+        over_claimed = [eid for eid, cl in claims.items() if len(cl) >= 2]
+        unclaimed = [e for e in self._threatening_evaders() if e.evader_id not in claims]
+        if not over_claimed or not unclaimed:
+            return 0
+        
+        redirect_range = self.pursuer_cfg.claim_redirect_range
+        redirects = 0
+        # Most contested evaders first, then by id for determinism
+        over_claimed.sort(key=lambda eid: (-len(claims[eid]), eid))
+        for eid in over_claimed:
+            old_target = evader_by_id[eid]
+            # Weakest claimant first; the strongest keeps its claim
+            for p in reversed(claims[eid][1:]):
+                if not unclaimed:
+                    return redirects
+                in_range = [
+                    e for e in unclaimed
+                    if np.linalg.norm(e.position - p.position) <= redirect_range
+                ]
+                if not in_range:
+                    continue  # no reachable alternative: leave on original target
+                new_target = min(in_range, key=lambda e: np.linalg.norm(e.position - p.position))
+                
+                if p.pursuer_id in old_target.chasing_pursuers:
+                    old_target.chasing_pursuers.remove(p.pursuer_id)
+                self._commit_intercept(p, new_target.evader_id)
+                unclaimed.remove(new_target)
+                redirects += 1
+        
+        return redirects
+    
+    def _uses_pursuer_policy(self, pursuer_actions) -> bool:
+        """True when the RL policy (not decide_action) picks pursuer modes this step."""
+        return (
+            self.pursuer_decision_mode == "rl"
+            and self.train_pursuers
+            and pursuer_actions is not None
+        )
+    
+    def _apply_policy_pursuer_actions(self, actions: np.ndarray) -> np.ndarray:
+        """
+        Decode RL decisions [mode, nudge_bin] per pursuer into state machine
+        states, and return the movement actions [throttle, nudge] for step().
+        
+        Modes: 0 guard, 1 return, 2/3/4 chase the 1st/2nd/3rd nearest evader
+        (same ordering as the observation). An empty chase slot falls back to
+        guard. Low battery forces return when hard_battery_override is set.
+        """
+        actions = np.asarray(actions).reshape(self.num_pursuers, 2)
+        move_actions = np.ones((self.num_pursuers, 2), dtype=np.float32)
+        
+        for i, pursuer in enumerate(self.pursuers):
+            mode = int(np.clip(actions[i, 0], 0, PURSUER_NUM_MODES - 1))
+            nudge_bin = int(np.clip(actions[i, 1], 0, PURSUER_NUM_NUDGE_BINS - 1))
+            move_actions[i, 1] = PURSUER_NUDGE_BINS[nudge_bin]
+            self._last_policy_modes[i] = mode
+            
+            pursuer.received_messages.clear()
+            pursuer.scan_radar(self.evaders, self.current_time)
+            
+            # Physical constraint: battery too low to keep operating away from station
+            if (self.pursuer_cfg.hard_battery_override
+                    and pursuer.battery < pursuer.return_threshold
+                    and pursuer.state != PursuerState.RECHARGING):
+                pursuer.set_decision(PursuerState.RETURNING)
+                continue
+            
+            if mode == PURSUER_MODE_RETURN:
+                pursuer.set_decision(PursuerState.RETURNING)
+                continue
+            
+            if mode >= PURSUER_MODE_CHASE_FIRST:
+                slot = mode - PURSUER_MODE_CHASE_FIRST
+                nearest = self._nearest_evaders(pursuer)
+                if slot < len(nearest):
+                    self._commit_intercept(pursuer, nearest[slot].evader_id)
+                    continue
+                # Empty slot: nothing to chase — fall through to guard
+            
+            pursuer.set_decision(PursuerState.GUARDING)
+        
+        return move_actions
     
     def _check_captures(self) -> List[int]:
         """Check for captures and return list of captured evader IDs."""
@@ -506,7 +679,6 @@ class MultiAgentPursuitEnv(gym.Env):
                 if dist <= self.arena_cfg.capture_radius:
                     evader.is_captured = True
                     evader.role = EvaderRole.CAPTURED
-                    pursuer.intercept_count += 1
                     captured.append(evader.evader_id)
                     
                     # Pursuer should return to base or find next target
@@ -550,10 +722,6 @@ class MultiAgentPursuitEnv(gym.Env):
         
         return captured_stations
     
-    def _check_goals(self) -> List[int]:
-        """Legacy method - now handled by _check_station_captures."""
-        return []
-    
     def _check_boundaries(self):
         """Keep agents within arena."""
         R = self.arena_cfg.radius
@@ -575,6 +743,7 @@ class MultiAgentPursuitEnv(gym.Env):
         captured: List[int],
         reached_goal: List[int],
         terminated: bool,
+        truncated: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Compute rewards for all agents with station capture/defense mechanics."""
         pursuer_rewards = np.zeros(self.num_pursuers, dtype=np.float32)
@@ -582,6 +751,13 @@ class MultiAgentPursuitEnv(gym.Env):
         
         p_cfg = self.config.pursuer_rewards
         e_cfg = self.config.evader_rewards
+        
+        # ===== TIMEOUT (episode hit max_steps without a decisive outcome) =====
+        if truncated and not terminated:
+            pursuer_rewards += p_cfg.timeout
+            for i, evader in enumerate(self.evaders):
+                if not evader.is_captured:
+                    evader_rewards[i] += e_cfg.timeout
         
         # ===== EVADER CAPTURE REWARDS =====
         for eid in captured:
@@ -596,8 +772,8 @@ class MultiAgentPursuitEnv(gym.Env):
             for i, evader in enumerate(self.evaders):
                 if not evader.is_captured:
                     evader_rewards[i] += e_cfg.reach_goal / max(1, self.num_evaders - len(captured))
-            # Big penalty for pursuers losing station
-            pursuer_rewards -= p_cfg.evader_reached_goal / self.num_pursuers
+            # Big penalty for pursuers losing station (evader_reached_goal is negative)
+            pursuer_rewards += p_cfg.evader_reached_goal / self.num_pursuers
         
         # ===== PURSUER SHAPING REWARDS =====
         for i, pursuer in enumerate(self.pursuers):
@@ -607,34 +783,54 @@ class MultiAgentPursuitEnv(gym.Env):
             # Get pursuer's assigned station
             my_station = self.stations[pursuer.assigned_station] if pursuer.assigned_station is not None else None
             
-            # Intercept shaping - reward closing distance to target
+            # Distance to assigned station
+            dist_to_my_station = np.linalg.norm(pursuer.position - my_station.position) if my_station else 0
+            
+            # Intercept shaping. Chasing a THREAT (evader within intercept_priority_distance of
+            # my station) is always rewarded and exempt from too-far penalties; chasing anything
+            # else is only rewarded within max_chase_distance of the station.
+            chasing_threat = False
             if pursuer.state == PursuerState.INTERCEPTING and pursuer.target_evader_id is not None:
                 target = next((e for e in self.evaders if e.evader_id == pursuer.target_evader_id), None)
                 if target and not target.is_captured:
                     dist = np.linalg.norm(target.position - pursuer.position)
-                    # Stronger reward the closer the evader is to our station
-                    station_urgency = 1.0
-                    if my_station:
-                        evader_to_station = np.linalg.norm(target.position - my_station.position)
-                        station_urgency = 1.0 + max(0, 20.0 - evader_to_station) / 10.0  # up to 3x boost
-                    pursuer_rewards[i] += p_cfg.closing_distance * station_urgency / (dist + 1.0)
+                    evader_to_station = (np.linalg.norm(target.position - my_station.position)
+                                         if my_station else float('inf'))
+                    chasing_threat = evader_to_station < self.pursuer_cfg.intercept_priority_distance
+                    max_chase = self.pursuer_cfg.max_chase_distance
+                    if chasing_threat or dist_to_my_station < max_chase:
+                        station_urgency = 1.0 + max(0, 20.0 - evader_to_station) / 10.0 if my_station else 1.0
+                        pursuer_rewards[i] += p_cfg.closing_distance * station_urgency / (dist + 1.0)
+                    else:
+                        # Too far from station while chasing a non-threat — penalize, encourage return
+                        pursuer_rewards[i] += p_cfg.too_far_from_station * (dist_to_my_station - max_chase) / max_chase
             
             # Station defense shaping - penalize if evader is capturing our station
             if my_station and my_station.is_active and my_station.capture_progress > 0:
                 # Station is being captured! Severe escalating penalty
-                pursuer_rewards[i] -= 2.0 * my_station.capture_progress
+                pursuer_rewards[i] -= 3.0 * my_station.capture_progress
             
-            # Reward for staying near assigned station when guarding
-            if pursuer.state == PursuerState.GUARDING and my_station:
-                dist_to_station = np.linalg.norm(pursuer.position - my_station.position)
-                if dist_to_station < self.pursuer_cfg.guard_patrol_radius + 2:
-                    pursuer_rewards[i] += 0.03  # Good positioning bonus
-                elif dist_to_station > 15:
-                    pursuer_rewards[i] -= 0.02  # Too far from station
+            # ===== PATROL ZONE REWARD =====
+            # Reward for staying within patrol radius of station
+            if my_station:
+                patrol_radius = self.pursuer_cfg.guard_patrol_radius
+                if dist_to_my_station < patrol_radius:
+                    # Good — in patrol zone
+                    pursuer_rewards[i] += p_cfg.patrol_zone_bonus
+                    # ...but 'return' while already parked should not tie with 'guard'
+                    if self._last_policy_modes[i] == PURSUER_MODE_RETURN:
+                        pursuer_rewards[i] += p_cfg.return_in_zone_penalty
+                elif dist_to_my_station < patrol_radius * 1.5:
+                    # Acceptable — near patrol zone
+                    pursuer_rewards[i] += p_cfg.patrol_zone_bonus * 0.3
+                elif not chasing_threat:
+                    # Too far from station (and not defending it against a threat)
+                    overshoot = (dist_to_my_station - patrol_radius) / patrol_radius
+                    pursuer_rewards[i] += p_cfg.too_far_from_station * overshoot
             
-            # Proactive detection reward — reward spotting evaders early
-            if pursuer.radar_contacts:
-                pursuer_rewards[i] += p_cfg.radar_detection_bonus * min(len(pursuer.radar_contacts), 3)
+            # Proactive detection reward — one-shot per evader per episode on first radar contact
+            if self._new_radar_contacts[i] > 0:
+                pursuer_rewards[i] += p_cfg.radar_detection_bonus * min(int(self._new_radar_contacts[i]), 3)
             
             # Coordination bonus — reward when partner is guarding while I intercept
             if pursuer.partner_id is not None and pursuer.partner_id < len(self.pursuers):
@@ -661,16 +857,21 @@ class MultiAgentPursuitEnv(gym.Env):
                 nearest = min(active_stations, key=lambda s: np.linalg.norm(s.position - evader.position))
                 dist_to_station = np.linalg.norm(nearest.position - evader.position)
                 
-                # Reward for getting closer to station
+                # Strong reward for getting closer to station
                 progress = 1.0 - (dist_to_station / (2 * self.arena_cfg.radius))
-                evader_rewards[i] += e_cfg.progress_to_goal * progress * 0.1
+                evader_rewards[i] += e_cfg.progress_to_goal * progress * 0.15
                 
-                # Bonus for being in capture zone
+                # Escalating bonus for being close to station (pressure zone)
+                if dist_to_station < 20:
+                    pressure = (20.0 - dist_to_station) / 20.0
+                    evader_rewards[i] += e_cfg.station_pressure_bonus * pressure
+                
+                # Big bonus for being in capture zone
                 if dist_to_station < self.station_cfg.station_radius:
-                    evader_rewards[i] += 0.2  # Reward for staying in capture zone
+                    evader_rewards[i] += 0.4  # Reward for staying in capture zone
                     
                     # Extra reward for capture progress
-                    evader_rewards[i] += 0.3 * nearest.capture_progress
+                    evader_rewards[i] += 0.5 * nearest.capture_progress
             
             # Detection penalty (but less severe - evaders may need to take risks)
             if evader.detected_pursuers:
@@ -725,6 +926,8 @@ class MultiAgentPursuitEnv(gym.Env):
         # Reset counters
         self.step_count = 0
         self.current_time = 0.0
+        self._radar_rewarded = [set() for _ in range(self.num_pursuers)]
+        self._new_radar_contacts[:] = 0
         
         # Create stations
         self.stations = spawn_stations(
@@ -783,14 +986,33 @@ class MultiAgentPursuitEnv(gym.Env):
         
         # Reset chase flags before pursuer decisions (will be set by decide_action)
         for evader in self.evaders:
-            evader.is_being_chased = False
+            evader.chasing_pursuers.clear()
         
-        # Update pursuer state machines (this sets is_being_chased on targeted evaders)
-        self._update_pursuer_states()
+        # Decide pursuer modes: RL policy or decide_action() state machine.
+        # Either path sets pursuer.state / target_evader_id and marks chased evaders.
+        self._last_policy_modes[:] = -1
+        use_policy = self._uses_pursuer_policy(pursuer_actions)
+        if use_policy:
+            pursuer_move_actions = self._apply_policy_pursuer_actions(pursuer_actions)
+        else:
+            self._update_pursuer_states()
+        
+        # Post-decision claim arbitration (see _arbitrate_pursuer_claims).
+        # RL decisions only: decide_action() has its own hunt/convergence tactic
+        # that arbitration measurably hurts, so it never runs on that path.
+        pursuer_redirects = 0
+        if use_policy and self.pursuer_cfg.claim_arbitration:
+            pursuer_redirects = self._arbitrate_pursuer_claims()
         
         # Scan for threats (pursuers detect evaders)
         for pursuer in self.pursuers:
             pursuer.scan_radar(self.evaders, self.current_time)
+        
+        # First-time detections this step (for the one-shot radar bonus)
+        for i, pursuer in enumerate(self.pursuers):
+            new_ids = set(pursuer.radar_contacts) - self._radar_rewarded[i]
+            self._new_radar_contacts[i] = len(new_ids)
+            self._radar_rewarded[i] |= new_ids
         
         # Evaders scan for pursuers
         for evader in self.evaders:
@@ -807,7 +1029,9 @@ class MultiAgentPursuitEnv(gym.Env):
         
         # Execute pursuer actions
         for i, pursuer in enumerate(self.pursuers):
-            if self.train_pursuers and pursuer_actions is not None:
+            if use_policy:
+                act = pursuer_move_actions[i]
+            elif self.train_pursuers and pursuer_actions is not None:
                 act = pursuer_actions[i]
             else:
                 act = self._compute_heuristic_pursuer_action(pursuer)
@@ -819,7 +1043,7 @@ class MultiAgentPursuitEnv(gym.Env):
             
             station = self.stations[pursuer.assigned_station] if pursuer.assigned_station is not None else None
             
-            pursuer.step(act, target, station, self.arena_cfg.dt)
+            pursuer.step(act, target, station, self.arena_cfg.dt, self.pursuers)
         
         # Execute evader actions
         formation_targets: Dict[int, np.ndarray] = {}
@@ -880,7 +1104,7 @@ class MultiAgentPursuitEnv(gym.Env):
         truncated = self.step_count >= self.arena_cfg.max_steps
         
         # Compute rewards
-        pursuer_rewards, evader_rewards = self._compute_rewards(captured, reached_goal, terminated)
+        pursuer_rewards, evader_rewards = self._compute_rewards(captured, reached_goal, terminated, truncated)
         
         # Combined reward dict
         rewards = {
@@ -900,6 +1124,8 @@ class MultiAgentPursuitEnv(gym.Env):
             'num_at_goal': self.flock.num_at_goal if self.flock else 0,
             'pursuer_states': [p.state.name for p in self.pursuers],
             'evader_roles': [e.role.name for e in self.evaders],
+            'pursuer_decision': 'rl' if use_policy else 'heuristic',
+            'pursuer_redirects': pursuer_redirects,
         }
         
         # Return single reward value for compatibility (sum of all)
@@ -1184,11 +1410,17 @@ class PursuerTrainingEnv(gym.Env):
             dtype=np.float32
         )
         
-        self.action_space = spaces.Box(
-            low=np.tile([0.0, -1.0], num_pursuers),
-            high=np.tile([1.0, 1.0], num_pursuers),
-            dtype=np.float32
-        )
+        # Flat per-pursuer actions; both modes are 2 values per pursuer
+        if self.multi_env.pursuer_decision_mode == "rl":
+            self.action_space = spaces.MultiDiscrete(
+                [PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS] * num_pursuers
+            )
+        else:
+            self.action_space = spaces.Box(
+                low=np.tile([0.0, -1.0], num_pursuers),
+                high=np.tile([1.0, 1.0], num_pursuers),
+                dtype=np.float32
+            )
         
         self.num_pursuers = num_pursuers
     

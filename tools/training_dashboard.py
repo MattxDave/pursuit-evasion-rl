@@ -4,15 +4,20 @@ Multi-Agent Training Dashboard
 Visualize training progress and evaluate model performance.
 """
 
+import argparse
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional
+
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 import pandas as pd
-from pathlib import Path
-from typing import Optional, List, Dict, Tuple
-import argparse
 from stable_baselines3 import PPO
-from collections import defaultdict
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from src.multi_config import get_default_multi_config, MultiAgentConfig
 from src.multi_environment import MultiAgentPursuitEnv

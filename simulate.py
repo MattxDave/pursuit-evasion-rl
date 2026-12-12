@@ -218,13 +218,7 @@ class Simulator:
         ax_dist.legend(loc="upper right", fontsize=8)
         
         outcome = trajectory["outcome"]
-        outcome_colors = {
-            "capture": "green", 
-            "escaped": "red",
-            "goal_reached": "orange", 
-            "timeout": "gray"
-        }
-        
+
         def init():
             pursuer_marker.set_data([], [])
             evader_marker.set_data([], [])
@@ -396,7 +390,7 @@ class Simulator:
                         f'{rate:.0f}%', ha='center', fontsize=10)
         
         # Average reward
-        bars2 = axes[1].bar(speeds, avg_rewards, color="coral", edgecolor="darkred")
+        axes[1].bar(speeds, avg_rewards, color="coral", edgecolor="darkred")
         axes[1].set_xlabel("Evader Speed (m/s)", fontsize=12)
         axes[1].set_ylabel("Average Reward", fontsize=12)
         axes[1].set_title("Average Reward vs Evader Speed", fontsize=14)

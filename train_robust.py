@@ -10,55 +10,111 @@ Key improvements:
 4. Improved reward shaping
 """
 
-import os
-import sys
 import argparse
-import numpy as np
+import json
+import os
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Dict, Any
-import json
+from typing import Any, Dict, List, Optional
 
-# Add src to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
+import numpy as np
 
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
+from stable_baselines3.common.vec_env import DummyVecEnv
 from stable_baselines3.common.monitor import Monitor
 
-from src.multi_environment import MultiAgentPursuitEnv
 from src.multi_config import MultiAgentConfig
+from src.multi_environment import MultiAgentPursuitEnv
 
 
-class DomainRandomizationWrapper:
-    """Wrapper that randomizes environment parameters each reset."""
-    
-    def __init__(self, env: MultiAgentPursuitEnv, randomization_config: Dict[str, Any]):
-        self.env = env
-        self.config = randomization_config
-        self.rng = np.random.default_rng()
-        
-    def randomize(self):
-        """Apply domain randomization before reset."""
-        cfg = self.config
-        
-        # Randomize speeds
-        if cfg.get('speed_variation', 0) > 0:
-            var = cfg['speed_variation']
-            self.env.pursuer_cfg.max_speed = 9.0 * (1 + self.rng.uniform(-var, var))
-            self.env.evader_cfg.max_speed = 11.0 * (1 + self.rng.uniform(-var, var))
-        
-        # Randomize arena
-        if cfg.get('arena_variation', 0) > 0:
-            var = cfg['arena_variation']
-            self.env.arena_cfg.radius = 50.0 * (1 + self.rng.uniform(-var, var))
-        
-        # Randomize detection ranges
-        if cfg.get('detection_variation', 0) > 0:
-            var = cfg['detection_variation']
-            self.env.evader_cfg.detection_range = 40.0 * (1 + self.rng.uniform(-var, var))
-            self.env.pursuer_cfg.radar_range = 35.0 * (1 + self.rng.uniform(-var, var))
+DEFAULT_PURSUER_SPEED = 9.0
+DEFAULT_EVADER_SPEED = 11.0
+DEFAULT_ARENA_RADIUS = 50.0
+DEFAULT_EVADER_DETECTION = 40.0
+DEFAULT_PURSUER_RADAR = 35.0
+SPEED_VARIATION = 0.15
+ARENA_VARIATION = 0.10
+DETECTION_VARIATION = 0.10
+
+
+def print_section(title: str):
+    """Print a consistent section header."""
+    print("\n" + "=" * 60)
+    print(title)
+    print("=" * 60)
+
+
+def build_curriculum_phases() -> List[Dict[str, float]]:
+    """Return curriculum phases from easiest to hardest."""
+    return [
+        {"pursuer_speed": 7.0, "evader_speed": 11.0},
+        {"pursuer_speed": 8.5, "evader_speed": 11.0},
+        {"pursuer_speed": 9.0, "evader_speed": 11.0},
+        {"pursuer_speed": 9.5, "evader_speed": 11.0},
+    ]
+
+
+def apply_domain_randomization(config: MultiAgentConfig, rng: np.random.Generator):
+    """Apply small randomized environment variations for robustness."""
+    config.pursuer.max_speed = DEFAULT_PURSUER_SPEED * (1 + rng.uniform(-SPEED_VARIATION, SPEED_VARIATION))
+    config.evader.max_speed = DEFAULT_EVADER_SPEED * (1 + rng.uniform(-SPEED_VARIATION, SPEED_VARIATION))
+    config.arena.radius = DEFAULT_ARENA_RADIUS * (1 + rng.uniform(-ARENA_VARIATION, ARENA_VARIATION))
+    config.evader.detection_range = DEFAULT_EVADER_DETECTION * (1 + rng.uniform(-DETECTION_VARIATION, DETECTION_VARIATION))
+    config.pursuer.radar_range = DEFAULT_PURSUER_RADAR * (1 + rng.uniform(-DETECTION_VARIATION, DETECTION_VARIATION))
+
+
+def build_model(
+    env: DummyVecEnv,
+    tensorboard_log: Path,
+    model_path: Optional[str] = None,
+    label: str = "model",
+) -> PPO:
+    """Create a PPO model or load an existing checkpoint."""
+    if model_path and os.path.exists(model_path):
+        print(f"Loading {label} model from {model_path}")
+        return PPO.load(model_path, env=env)
+
+    return PPO(
+        "MlpPolicy",
+        env,
+        learning_rate=3e-4,
+        n_steps=2048,
+        batch_size=256,
+        n_epochs=10,
+        gamma=0.99,
+        gae_lambda=0.95,
+        clip_range=0.2,
+        ent_coef=0.01,
+        vf_coef=0.5,
+        max_grad_norm=0.5,
+        verbose=1,
+        tensorboard_log=str(tensorboard_log),
+    )
+
+
+def build_callbacks(
+    save_freq: int,
+    n_envs: int,
+    checkpoint_dir: Path,
+    name_prefix: str,
+    metrics_dir: Path,
+    curriculum_callback: Optional[BaseCallback] = None,
+) -> List[BaseCallback]:
+    """Build the callback list for a training phase."""
+    callbacks: List[BaseCallback] = [
+        CheckpointCallback(
+            save_freq=max(1, save_freq // n_envs),
+            save_path=str(checkpoint_dir),
+            name_prefix=name_prefix,
+        ),
+        RobustTrainingMetrics(str(metrics_dir)),
+    ]
+
+    if curriculum_callback is not None:
+        callbacks.append(curriculum_callback)
+
+    return callbacks
 
 
 class CurriculumCallback(BaseCallback):
@@ -114,48 +170,6 @@ class CurriculumCallback(BaseCallback):
             env.station_cfg.pursuers_per_station = phase['num_pursuers_per_station']
 
 
-class SelfPlayCallback(BaseCallback):
-    """
-    Callback for population-based self-play training.
-    
-    Maintains a pool of past models and periodically updates opponents.
-    """
-    
-    def __init__(self,
-                 save_dir: str,
-                 opponent_update_freq: int = 50_000,
-                 pool_size: int = 5,
-                 verbose: int = 1):
-        super().__init__(verbose)
-        self.save_dir = Path(save_dir)
-        self.opponent_update_freq = opponent_update_freq
-        self.pool_size = pool_size
-        self.model_pool: List[Path] = []
-        self.last_update = 0
-        
-    def _on_step(self) -> bool:
-        # Periodically save current model to pool
-        if self.num_timesteps - self.last_update >= self.opponent_update_freq:
-            self._save_to_pool()
-            self.last_update = self.num_timesteps
-        return True
-    
-    def _save_to_pool(self):
-        """Save current model to opponent pool."""
-        model_path = self.save_dir / f"pool_model_{self.num_timesteps}.zip"
-        self.model.save(model_path)
-        self.model_pool.append(model_path)
-        
-        # Keep pool size limited
-        while len(self.model_pool) > self.pool_size:
-            old_model = self.model_pool.pop(0)
-            if old_model.exists():
-                old_model.unlink()
-        
-        if self.verbose:
-            print(f"\nSaved model to pool ({len(self.model_pool)} models)")
-
-
 class RobustTrainingMetrics(BaseCallback):
     """Track detailed training metrics."""
     
@@ -164,11 +178,9 @@ class RobustTrainingMetrics(BaseCallback):
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
         
-        self.episode_rewards = {'pursuer': [], 'evader': []}
         self.episode_lengths = []
         self.captures = []
         self.goals = []
-        self.win_rates = {'pursuer': [], 'evader': []}
         
     def _on_step(self) -> bool:
         # Check for episode end
@@ -207,20 +219,8 @@ def create_env(
     
     config = MultiAgentConfig()
     
-    # Apply domain randomization settings
     if domain_randomization:
-        rng = np.random.default_rng(seed)
-        
-        # Speed variation ±15%
-        config.pursuer.max_speed = 9.0 * (1 + rng.uniform(-0.15, 0.15))
-        config.evader.max_speed = 11.0 * (1 + rng.uniform(-0.15, 0.15))
-        
-        # Arena variation ±10%
-        config.arena.radius = 50.0 * (1 + rng.uniform(-0.1, 0.1))
-        
-        # Detection range variation ±10%
-        config.evader.detection_range = 40.0 * (1 + rng.uniform(-0.1, 0.1))
-        config.pursuer.radar_range = 35.0 * (1 + rng.uniform(-0.1, 0.1))
+        apply_domain_randomization(config, np.random.default_rng(seed))
     
     env = MultiAgentPursuitEnv(
         config=config,
@@ -240,6 +240,9 @@ def make_vec_env(
 ) -> DummyVecEnv:
     """Create vectorized environment."""
     
+    log_path = Path(log_dir)
+    log_path.mkdir(parents=True, exist_ok=True)
+
     def make_env(rank: int):
         def _init():
             env = create_env(
@@ -280,31 +283,16 @@ def train_robust(
     model_dir = log_path / "models"
     model_dir.mkdir(exist_ok=True)
     
-    print(f"Training with:")
+    print("Training with:")
     print(f"  Total timesteps: {total_timesteps:,}")
     print(f"  Parallel envs: {n_envs}")
     print(f"  Curriculum learning: {use_curriculum}")
     print(f"  Domain randomization: {use_domain_randomization}")
     print(f"  Log directory: {log_dir}")
-    
-    # Curriculum phases - gradually increase difficulty
-    curriculum_phases = [
-        # Phase 1: Easy - slow pursuers
-        {'pursuer_speed': 7.0, 'evader_speed': 11.0},
-        # Phase 2: Medium - normal pursuers
-        {'pursuer_speed': 8.5, 'evader_speed': 11.0},
-        # Phase 3: Hard - fast pursuers
-        {'pursuer_speed': 9.0, 'evader_speed': 11.0},
-        # Phase 4: Very hard - slightly faster pursuers
-        {'pursuer_speed': 9.5, 'evader_speed': 11.0},
-    ]
-    
-    # =========================================================================
-    # PHASE 1: Train Evaders (Pursuers use heuristic)
-    # =========================================================================
-    print("\n" + "="*60)
-    print("PHASE 1: Training Evaders")
-    print("="*60)
+
+    curriculum_phases = build_curriculum_phases()
+
+    print_section("PHASE 1: Training Evaders")
     
     evader_env = make_vec_env(
         n_envs=n_envs,
@@ -314,46 +302,30 @@ def train_robust(
         log_dir=str(log_path / "evader_training"),
     )
     
-    # Create or load evader model
-    if evader_model_path and os.path.exists(evader_model_path):
-        print(f"Loading evader model from {evader_model_path}")
-        evader_model = PPO.load(evader_model_path, env=evader_env)
-    else:
-        evader_model = PPO(
-            "MlpPolicy",
-            evader_env,
-            learning_rate=3e-4,
-            n_steps=2048,
-            batch_size=256,
-            n_epochs=10,
-            gamma=0.99,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.01,
-            vf_coef=0.5,
-            max_grad_norm=0.5,
-            verbose=1,
-            tensorboard_log=str(log_path / "tb_evader"),
-        )
-    
-    # Callbacks for evader training
-    evader_callbacks = [
-        CheckpointCallback(
-            save_freq=save_freq // n_envs,
-            save_path=str(model_dir / "evader_checkpoints"),
-            name_prefix="evader",
-        ),
-        RobustTrainingMetrics(str(log_path / "evader_metrics")),
-    ]
+    evader_model = build_model(
+        env=evader_env,
+        tensorboard_log=log_path / "tb_evader",
+        model_path=evader_model_path,
+        label="evader",
+    )
     
     if use_curriculum:
-        evader_callbacks.append(
-            CurriculumCallback(
-                evader_env,
-                phases=curriculum_phases,
-                phase_timesteps=total_timesteps // (2 * len(curriculum_phases)),
-            )
+        evader_curriculum = CurriculumCallback(
+            evader_env,
+            phases=curriculum_phases,
+            phase_timesteps=total_timesteps // (2 * len(curriculum_phases)),
         )
+    else:
+        evader_curriculum = None
+
+    evader_callbacks = build_callbacks(
+        save_freq=save_freq,
+        n_envs=n_envs,
+        checkpoint_dir=model_dir / "evader_checkpoints",
+        name_prefix="evader",
+        metrics_dir=log_path / "evader_metrics",
+        curriculum_callback=evader_curriculum,
+    )
     
     # Train evaders
     evader_model.learn(
@@ -365,12 +337,7 @@ def train_robust(
     evader_model.save(model_dir / "evader_robust")
     evader_env.close()
     
-    # =========================================================================
-    # PHASE 2: Train Pursuers (Evaders use trained model)
-    # =========================================================================
-    print("\n" + "="*60)
-    print("PHASE 2: Training Pursuers against trained Evaders")
-    print("="*60)
+    print_section("PHASE 2: Training Pursuers against trained Evaders")
     
     pursuer_env = make_vec_env(
         n_envs=n_envs,
@@ -380,37 +347,20 @@ def train_robust(
         log_dir=str(log_path / "pursuer_training"),
     )
     
-    # Create or load pursuer model
-    if pursuer_model_path and os.path.exists(pursuer_model_path):
-        print(f"Loading pursuer model from {pursuer_model_path}")
-        pursuer_model = PPO.load(pursuer_model_path, env=pursuer_env)
-    else:
-        pursuer_model = PPO(
-            "MlpPolicy",
-            pursuer_env,
-            learning_rate=3e-4,
-            n_steps=2048,
-            batch_size=256,
-            n_epochs=10,
-            gamma=0.99,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.01,
-            vf_coef=0.5,
-            max_grad_norm=0.5,
-            verbose=1,
-            tensorboard_log=str(log_path / "tb_pursuer"),
-        )
-    
-    # Callbacks for pursuer training
-    pursuer_callbacks = [
-        CheckpointCallback(
-            save_freq=save_freq // n_envs,
-            save_path=str(model_dir / "pursuer_checkpoints"),
-            name_prefix="pursuer",
-        ),
-        RobustTrainingMetrics(str(log_path / "pursuer_metrics")),
-    ]
+    pursuer_model = build_model(
+        env=pursuer_env,
+        tensorboard_log=log_path / "tb_pursuer",
+        model_path=pursuer_model_path,
+        label="pursuer",
+    )
+
+    pursuer_callbacks = build_callbacks(
+        save_freq=save_freq,
+        n_envs=n_envs,
+        checkpoint_dir=model_dir / "pursuer_checkpoints",
+        name_prefix="pursuer",
+        metrics_dir=log_path / "pursuer_metrics",
+    )
     
     # Train pursuers
     pursuer_model.learn(
@@ -422,12 +372,7 @@ def train_robust(
     pursuer_model.save(model_dir / "pursuer_robust")
     pursuer_env.close()
     
-    # =========================================================================
-    # PHASE 3: Joint Self-Play Training
-    # =========================================================================
-    print("\n" + "="*60)
-    print("PHASE 3: Joint Self-Play Training")
-    print("="*60)
+    print_section("PHASE 3: Joint Self-Play Training")
     
     # Create self-play environment
     selfplay_env = make_vec_env(
@@ -469,9 +414,7 @@ def train_robust(
     evader_model.save(final_dir / "evader_model")
     pursuer_model.save(final_dir / "pursuer_model")
     
-    print("\n" + "="*60)
-    print("Training Complete!")
-    print("="*60)
+    print_section("Training Complete!")
     print(f"Final models saved to: {final_dir}")
     
     return str(final_dir)
