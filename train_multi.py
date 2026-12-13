@@ -35,6 +35,7 @@ from src.multi_environment import (
     PursuerTrainingEnv,
     EvaderTrainingEnv,
 )
+from src.shared_policy import make_shared_vec_env
 
 console = Console()
 
@@ -83,10 +84,40 @@ def make_evader_env(config: MultiAgentConfig, seed: int = 0):
     return _init
 
 
+def build_envs(config: MultiAgentConfig, args: argparse.Namespace, team: str):
+    """
+    Training and evaluation environments for one team, plus agents per game.
+
+    Team policy (default): one environment per game; the network sees the whole team.
+    Shared policy (--shared-policy): one environment per agent per game
+    (src/shared_policy.py); the network sees one agent at a time.
+    Returns (env, eval_env, agents_per_env): SB3 counts one timestep per environment,
+    so a shared-policy run advances agents_per_env timesteps per game step.
+    """
+    if config.training.shared_policy:
+        env = make_shared_vec_env(config, team=team, n_games=args.n_envs,
+                                  use_subprocess=args.n_envs > 1)
+        eval_env = make_shared_vec_env(config, team=team, n_games=1, use_subprocess=False)
+        agents_per_game = env.num_envs // args.n_envs
+        console.print(f"Shared policy: {args.n_envs} games x {agents_per_game} {team} "
+                      f"= {env.num_envs} agent environments "
+                      f"(team reward weight {config.training.shared_team_reward_weight})")
+        return env, eval_env, agents_per_game
+
+    make_env = make_pursuer_env if team == "pursuers" else make_evader_env
+    if args.n_envs > 1:
+        env = SubprocVecEnv([make_env(config, i) for i in range(args.n_envs)])
+        console.print(f"Using SubprocVecEnv with {args.n_envs} processes")
+    else:
+        env = DummyVecEnv([make_env(config)])
+    eval_env = DummyVecEnv([make_env(config)])
+    return env, eval_env, 1
+
+
 def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
     """Train pursuer policy."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = f"{args.name}_pursuers_{timestamp}"
+    run_name = f"{args.name}_pursuers{'_shared' if config.training.shared_policy else ''}_{timestamp}"
     
     log_dir = Path(config.log_dir) / run_name
     model_dir = Path(config.model_dir) / run_name
@@ -107,15 +138,8 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
     console.print(f"Model directory: {model_dir}")
     console.print(f"[bold cyan]{'='*60}[/bold cyan]\n")
     
-    # Create environments
-    if args.n_envs > 1:
-        env = SubprocVecEnv([make_pursuer_env(config, i) for i in range(args.n_envs)])
-        console.print(f"Using SubprocVecEnv with {args.n_envs} processes")
-    else:
-        env = DummyVecEnv([make_pursuer_env(config)])
-    
-    # Evaluation environment
-    eval_env = DummyVecEnv([make_pursuer_env(config)])
+    # Create training and evaluation environments
+    env, eval_env, agents_per_env = build_envs(config, args, "pursuers")
     
     # Create model
     policy_kwargs = dict(
@@ -148,7 +172,7 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
         best_model_save_path=str(model_dir / "best"),
         log_path=str(log_dir / "eval"),
         eval_freq=max(1, config.training.eval_freq // args.n_envs),  # SB3 counts vec-env calls
-        n_eval_episodes=config.training.eval_episodes,
+        n_eval_episodes=config.training.eval_episodes * agents_per_env,  # every agent ends its own episode
         deterministic=True,
     )
     
@@ -163,7 +187,7 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
     # Train
     console.print("\n[bold green]Starting pursuer training...[/bold green]")
     model.learn(
-        total_timesteps=args.timesteps,
+        total_timesteps=args.timesteps * agents_per_env,  # --timesteps counts game steps
         callback=callbacks,
         progress_bar=True,
     )
@@ -186,7 +210,7 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
 def train_evaders(config: MultiAgentConfig, args: argparse.Namespace):
     """Train evader policy."""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = f"{args.name}_evaders_{timestamp}"
+    run_name = f"{args.name}_evaders{'_shared' if config.training.shared_policy else ''}_{timestamp}"
     
     log_dir = Path(config.log_dir) / run_name
     model_dir = Path(config.model_dir) / run_name
@@ -203,14 +227,8 @@ def train_evaders(config: MultiAgentConfig, args: argparse.Namespace):
     console.print(f"Model directory: {model_dir}")
     console.print(f"[bold cyan]{'='*60}[/bold cyan]\n")
     
-    # Create environments
-    if args.n_envs > 1:
-        env = SubprocVecEnv([make_evader_env(config, i) for i in range(args.n_envs)])
-        console.print(f"Using SubprocVecEnv with {args.n_envs} processes")
-    else:
-        env = DummyVecEnv([make_evader_env(config)])
-    
-    eval_env = DummyVecEnv([make_evader_env(config)])
+    # Create training and evaluation environments
+    env, eval_env, agents_per_env = build_envs(config, args, "evaders")
     
     policy_kwargs = dict(
         net_arch=dict(
@@ -241,7 +259,7 @@ def train_evaders(config: MultiAgentConfig, args: argparse.Namespace):
         best_model_save_path=str(model_dir / "best"),
         log_path=str(log_dir / "eval"),
         eval_freq=max(1, config.training.eval_freq // args.n_envs),  # SB3 counts vec-env calls
-        n_eval_episodes=config.training.eval_episodes,
+        n_eval_episodes=config.training.eval_episodes * agents_per_env,  # every agent ends its own episode
         deterministic=True,
     )
     
@@ -255,7 +273,7 @@ def train_evaders(config: MultiAgentConfig, args: argparse.Namespace):
     
     console.print("\n[bold green]Starting evader training...[/bold green]")
     model.learn(
-        total_timesteps=args.timesteps,
+        total_timesteps=args.timesteps * agents_per_env,  # --timesteps counts game steps
         callback=callbacks,
         progress_bar=True,
     )
@@ -280,7 +298,7 @@ def train_alternating(config: MultiAgentConfig, args: argparse.Namespace):
     This creates a self-play dynamic where each side improves against the other.
     """
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = f"{args.name}_selfplay_{timestamp}"
+    run_name = f"{args.name}_selfplay{'_shared' if config.training.shared_policy else ''}_{timestamp}"
     
     log_dir = Path(config.log_dir) / run_name
     model_dir = Path(config.model_dir) / run_name
@@ -295,8 +313,10 @@ def train_alternating(config: MultiAgentConfig, args: argparse.Namespace):
     console.print(f"[bold magenta]{'='*60}[/bold magenta]\n")
     
     # Initialize both models
-    pursuer_env = SubprocVecEnv([make_pursuer_env(config, i) for i in range(args.n_envs)])
-    evader_env = SubprocVecEnv([make_evader_env(config, i) for i in range(args.n_envs)])
+    pursuer_env, pursuer_eval_env, pursuer_agents = build_envs(config, args, "pursuers")
+    evader_env, evader_eval_env, evader_agents = build_envs(config, args, "evaders")
+    pursuer_eval_env.close()
+    evader_eval_env.close()
     
     policy_kwargs = dict(
         net_arch=dict(
@@ -344,7 +364,7 @@ def train_alternating(config: MultiAgentConfig, args: argparse.Namespace):
                 # Train pursuers
                 console.print(f"\n[cyan]Phase {phase + 1}: Training PURSUERS[/cyan]")
                 pursuer_model.learn(
-                    total_timesteps=phase_steps,
+                    total_timesteps=phase_steps * pursuer_agents,
                     reset_num_timesteps=False,
                     progress_bar=False,
                 )
@@ -352,7 +372,7 @@ def train_alternating(config: MultiAgentConfig, args: argparse.Namespace):
                 # Train evaders
                 console.print(f"\n[green]Phase {phase + 1}: Training EVADERS[/green]")
                 evader_model.learn(
-                    total_timesteps=phase_steps,
+                    total_timesteps=phase_steps * evader_agents,
                     reset_num_timesteps=False,
                     progress_bar=False,
                 )
@@ -404,6 +424,16 @@ def main():
         help="Torch device (cpu is fastest for these small MLPs; mps/cuda also accepted)"
     )
     
+    parser.add_argument(
+        "--shared-policy", action="store_true",
+        help="Parameter sharing: one network that each agent runs on its own observation "
+             "(src/shared_policy.py) instead of one network for the whole team"
+    )
+    parser.add_argument(
+        "--team-reward-weight", type=float, default=None,
+        help="Shared policy only: per-agent reward = (1-w)*own + w*team mean (default 0.5)"
+    )
+    
     # Training parameters (None = take from the config/preset)
     parser.add_argument("--timesteps", type=int, default=None, help="Total timesteps")
     parser.add_argument("--n-envs", type=int, default=None, help="Number of parallel environments")
@@ -447,6 +477,10 @@ def main():
         config.evader.max_speed = args.evader_speed
     if args.detection_range is not None:
         config.evader.detection_range = args.detection_range
+    if args.shared_policy:
+        config.training.shared_policy = True
+    if args.team_reward_weight is not None:
+        config.training.shared_team_reward_weight = args.team_reward_weight
     if args.timesteps is None:
         args.timesteps = config.training.total_timesteps
     if args.n_envs is None:

@@ -23,6 +23,7 @@ from stable_baselines3 import PPO
 
 from src.multi_config import MultiAgentConfig, get_default_multi_config
 from src.multi_environment import MultiAgentPursuitEnv
+from src.shared_policy import predict_team_actions
 from src.multi_agents import PursuerState, EvaderRole
 
 
@@ -464,15 +465,12 @@ class CleanVisualizer:
             p_act = None
             e_act = None
             
+            # Works with team-level and shared-policy (one network per agent) models alike
             if self.pursuer_model:
-                p_obs = obs['pursuers'].flatten()
-                p_act, _ = self.pursuer_model.predict(p_obs, deterministic=True)
-                p_act = p_act.reshape(self.env.num_pursuers, 2)
+                p_act = predict_team_actions(self.pursuer_model, obs['pursuers'], 2)
             
             if self.evader_model:
-                e_obs = obs['evaders'].flatten()
-                e_act, _ = self.evader_model.predict(e_obs, deterministic=True)
-                e_act = e_act.reshape(self.env.num_evaders, 3)
+                e_act = predict_team_actions(self.evader_model, obs['evaders'], 3)
             
             # Step
             obs, rewards, term, trunc, info = self.env.step({

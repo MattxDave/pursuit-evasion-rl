@@ -1059,6 +1059,106 @@ def test_edge_cases():
     return v
 
 
+def test_shared_policy():
+    """Parameter sharing: one network per agent instead of one per team (src/shared_policy.py)."""
+    print("\n[Testing Shared Policy...]")
+    v = LogicValidator()
+    from stable_baselines3 import PPO
+    from src.shared_policy import (
+        TeamEnv, SerialTeamVecEnv, SharedAgentVecEnv, make_shared_vec_env,
+        blend_team_rewards, predict_team_actions, is_shared_policy_model,
+    )
+
+    # Reward blend: w=0 individual, w=1 team mean, 0.5 halfway
+    own = np.array([4.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v.assert_true(np.allclose(blend_team_rewards(own, 0.0), own), "Blend w=0 keeps individual rewards")
+    v.assert_true(np.allclose(blend_team_rewards(own, 1.0), 1.0), "Blend w=1 gives every agent the team mean")
+    v.assert_true(np.allclose(blend_team_rewards(own, 0.5), [2.5, 0.5, 0.5, 0.5]), "Blend w=0.5 is halfway")
+    v.assert_true(np.isclose(blend_team_rewards(own, 0.5).sum(), own.sum()),
+                  "Blending keeps the team total unchanged")
+
+    # TeamEnv returns the same per-agent rewards as the raw environment (w=0, same seed/actions)
+    cfg = get_quick_pursuer_training_config()
+    team_env = TeamEnv(config=cfg, team="pursuers", team_reward_weight=0.0)
+    raw_env = MultiAgentPursuitEnv(config=cfg, train_pursuers=True, train_evaders=False)
+    t_obs, _ = team_env.reset(seed=7)
+    r_obs, _ = raw_env.reset(seed=7)
+    v.assert_true(t_obs.shape == (raw_env.num_pursuers, 28), "Pursuer TeamEnv obs is (agents, 28)",
+                  f"got {t_obs.shape}")
+    v.assert_true(np.allclose(t_obs, r_obs['pursuers']), "TeamEnv obs rows are the raw per-pursuer obs")
+    rng = np.random.default_rng(0)
+    match = True
+    for _ in range(30):
+        acts = rng.integers(0, [PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS], size=(raw_env.num_pursuers, 2))
+        _, t_rew, _, _, t_info = team_env.step(acts)
+        _, r_rew, _, _, _ = raw_env.step({'pursuers': acts, 'evaders': None})
+        match &= bool(np.allclose(t_rew, r_rew['pursuers'], atol=1e-5))
+        match &= bool(np.isclose(t_info['team_reward'], r_rew['pursuers'].sum(), atol=1e-4))
+    v.assert_true(match, "TeamEnv per-agent rewards match the raw environment step for step")
+
+    # SharedAgentVecEnv: one environment per agent, agents of a game finish together
+    short = get_quick_pursuer_training_config()
+    short.arena.max_steps = 6
+    venv = make_shared_vec_env(short, team="pursuers", n_games=2, seed=3,
+                               use_subprocess=False, monitor=False)
+    n_agents = venv.num_envs // 2
+    obs = venv.reset()
+    v.assert_true(venv.num_envs == 2 * raw_env.num_pursuers, "2 games x 4 pursuers = 8 environments",
+                  f"got {venv.num_envs}")
+    v.assert_true(obs.shape == (venv.num_envs, 28), "Shared VecEnv obs is one 28-number row per agent",
+                  f"got {obs.shape}")
+    v.assert_true(venv.action_space.shape == (2,), "Each agent takes one [mode, nudge] action")
+    done_steps = None
+    for step in range(6):
+        acts = np.array([venv.action_space.sample() for _ in range(venv.num_envs)])
+        obs, rew, dones, infos = venv.step(acts)
+        if dones.any():
+            done_steps = (step, dones.copy(), infos)
+            break
+    v.assert_true(done_steps is not None and done_steps[1].all(),
+                  "All agents of all games end on the same step at the time limit")
+    if done_steps is not None:
+        infos = done_steps[2]
+        v.assert_true(all(np.asarray(i['terminal_observation']).shape == (28,) for i in infos),
+                      "Each agent gets its own terminal observation")
+        v.assert_true([i['agent_index'] for i in infos[:n_agents]] == list(range(n_agents)),
+                      "Agent index follows the environment order within a game")
+    venv.close()
+
+    # Captured evaders: zero observation, zero reward afterwards
+    ev_env = TeamEnv(config=cfg, team="evaders")
+    ev_env.reset(seed=5)
+    ev_env.multi_env.evaders[0].is_captured = True
+    e_obs, e_rew, _, _, _ = ev_env.step(np.tile([1.0, 0.0, 0.0], (ev_env.n_agents, 1)))
+    v.assert_true(e_obs.shape == (ev_env.n_agents, 40), "Evader TeamEnv obs is (agents, 40)")
+    v.assert_true(np.all(e_obs[0] == 0.0) and e_rew[0] == 0.0,
+                  "A captured evader sees zeros and earns nothing",
+                  f"obs sum {np.abs(e_obs[0]).sum()}, reward {e_rew[0]}")
+    v.assert_true(np.any(e_obs[1] != 0.0), "Free evaders keep their observations")
+
+    # PPO trains on it, and predict_team_actions handles shared and team-level models
+    tiny = make_shared_vec_env(cfg, team="pursuers", n_games=1, seed=1, use_subprocess=False)
+    shared_model = PPO("MlpPolicy", tiny, n_steps=16, batch_size=32, n_epochs=1,
+                       policy_kwargs=dict(net_arch=[16]), device="cpu", verbose=0)
+    shared_model.learn(total_timesteps=128)
+    v.assert_true(shared_model.num_timesteps >= 128, "PPO trains on the shared-policy VecEnv")
+    tiny.close()
+    team_obs = r_obs['pursuers']
+    v.assert_true(is_shared_policy_model(shared_model, team_obs), "Shared model detected by its 28-number input")
+    shared_acts = predict_team_actions(shared_model, team_obs, 2)
+    v.assert_true(shared_acts.shape == (raw_env.num_pursuers, 2), "Shared model gives one action row per pursuer")
+    # Same network, any team size: 6 pursuers' observations still work
+    six = np.concatenate([team_obs, team_obs[:2]])
+    v.assert_true(predict_team_actions(shared_model, six, 2).shape == (6, 2),
+                  "Shared model works with a different number of pursuers")
+    team_model = PPO("MlpPolicy", PursuerTrainingEnv(config=cfg), n_steps=16, batch_size=16,
+                     policy_kwargs=dict(net_arch=[16]), device="cpu", verbose=0)
+    v.assert_true(not is_shared_policy_model(team_model, team_obs), "Team-level model detected by its 112-number input")
+    v.assert_true(predict_team_actions(team_model, team_obs, 2).shape == (raw_env.num_pursuers, 2),
+                  "Team-level model still predicts through the same helper")
+    return v
+
+
 def run_all_tests():
     """Run all validation tests."""
     print("="*70)
@@ -1080,6 +1180,7 @@ def run_all_tests():
     all_validators.append(test_reward_trace_fixes())
     all_validators.append(test_visuals_smoke())
     all_validators.append(test_edge_cases())
+    all_validators.append(test_shared_policy())
     
     # Combine results
     combined = LogicValidator()

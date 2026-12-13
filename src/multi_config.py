@@ -182,6 +182,12 @@ class TrainingConfig:
     alternating_training: bool = True       # Alternate training pursuer/evader
     alternating_steps: int = 100_000        # Steps before switching
 
+    # Parameter sharing (src/shared_policy.py): one network that each agent runs on its own
+    # observation, instead of one network that sees and steers the whole team at once.
+    shared_policy: bool = False
+    # Per-agent reward = (1 - w) * own + w * team mean. 0 = individual, 1 = pure team reward.
+    shared_team_reward_weight: float = 0.5
+
 
 @dataclass
 class MultiAgentConfig:

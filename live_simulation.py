@@ -40,6 +40,7 @@ from src.multi_config import (
     get_quick_pursuer_training_config,
 )
 from src.multi_environment import MultiAgentPursuitEnv
+from src.shared_policy import predict_team_actions
 from src.tactical_viz import TacticalRenderer, VisualConfig
 
 
@@ -106,12 +107,11 @@ class LiveSimulation:
     # ------------------------------------------------------------------ loop
     def step(self):
         pursuer_actions = evader_actions = None
+        # Works with team-level and shared-policy (one network per agent) models alike
         if self.pursuer_model is not None:
-            a, _ = self.pursuer_model.predict(self.obs['pursuers'].flatten(), deterministic=True)
-            pursuer_actions = np.asarray(a).reshape(self.env.num_pursuers, 2)
+            pursuer_actions = predict_team_actions(self.pursuer_model, self.obs['pursuers'], 2)
         if self.evader_model is not None:
-            a, _ = self.evader_model.predict(self.obs['evaders'].flatten(), deterministic=True)
-            evader_actions = np.asarray(a).reshape(self.env.num_evaders, 3)
+            evader_actions = predict_team_actions(self.evader_model, self.obs['evaders'], 3)
 
         self.obs, rewards, terminated, truncated, info = self.env.step(
             {'pursuers': pursuer_actions, 'evaders': evader_actions})

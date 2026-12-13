@@ -65,6 +65,28 @@ python train_multi.py --mode alternating --timesteps 1000000 --n-envs 12
 python train_robust.py --timesteps 1000000 --n-envs 8
 ```
 
+#### Shared policy (parameter sharing)
+
+By default one network sees and steers a whole team (4 pursuers: 112 numbers in, 8 out,
+team reward summed). With `--shared-policy`, one network is run by each agent on its own
+observation (28 numbers in for a pursuer, one `[mode, nudge]` out), and every agent of every
+game is a separate environment to PPO (`src/shared_policy.py`). The network learns from all
+agents' experience at once and works with any team size.
+
+```bash
+python train_multi.py --mode pursuers --preset quick --shared-policy --name shared_v1
+python train_multi.py --mode evaders --shared-policy --team-reward-weight 0.3
+```
+
+- `--timesteps` still counts game steps; SB3's own step counter (and the steps/s printout)
+  counts agent steps, so it runs 4x (pursuers) or 3x (evaders) faster.
+- Each agent's reward is `(1 - w) * own + w * team mean`, with `w` from
+  `--team-reward-weight` (default 0.5, stored as `training.shared_team_reward_weight`).
+- Captured evaders keep their slot until the game ends, with a zero observation and zero reward.
+- The simulators detect a shared model by its input size, so `--pursuer-model` and
+  `--evader-model` accept either kind. Team-level and shared models are not interchangeable
+  for further training.
+
 CLI overrides such as `--arena-radius` only apply when passed; otherwise the
 tuned values in `src/multi_config.py` are used.
 
