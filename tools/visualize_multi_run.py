@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.multi_config import get_default_multi_config, MultiAgentConfig
 from src.multi_environment import MultiAgentPursuitEnv
+from src.shared_policy import predict_team_actions
 from src.multi_agents import PursuerState, EvaderRole
 
 
@@ -589,19 +590,15 @@ def collect_trajectory(env: MultiAgentPursuitEnv, config: MultiAgentConfig,
         evader_obs_all = obs['evaders']    # Shape: (n_evaders, obs_dim)
         
         if pursuer_model:
-            # Model expects flattened obs and outputs flattened actions
-            flat_obs = pursuer_obs_all.flatten()
-            flat_action, _ = pursuer_model.predict(flat_obs, deterministic=True)
-            actions['pursuers'] = flat_action.reshape(n_pursuers, 2)
+            # Team-level or shared-policy model
+            actions['pursuers'] = predict_team_actions(pursuer_model, pursuer_obs_all, 2)
         else:
             # Use heuristic - None tells env to use built-in heuristic
             actions['pursuers'] = None
         
         if evader_model:
-            # Model expects flattened obs and outputs flattened actions
-            flat_obs = evader_obs_all.flatten()
-            flat_action, _ = evader_model.predict(flat_obs, deterministic=True)
-            actions['evaders'] = flat_action.reshape(n_evaders, 2)
+            # Team-level or shared-policy model; evader actions are [throttle, heading, scatter]
+            actions['evaders'] = predict_team_actions(evader_model, evader_obs_all, 3)
         else:
             # Use heuristic - None tells env to use built-in heuristic
             actions['evaders'] = None

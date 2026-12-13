@@ -39,11 +39,11 @@ warnings.filterwarnings("ignore")
 from src.multi_config import MultiAgentConfig, get_quick_pursuer_training_config
 from src.multi_environment import (
     MultiAgentPursuitEnv,
-    PursuerTrainingEnv,
     PURSUER_MODE_GUARD,
     PURSUER_MODE_RETURN,
     PURSUER_MODE_CHASE_FIRST,
 )
+from src.shared_policy import predict_team_actions
 
 ActionFn = Callable[[dict, MultiAgentPursuitEnv], np.ndarray]
 
@@ -86,12 +86,10 @@ def threat_chase(obs, env: MultiAgentPursuitEnv) -> np.ndarray:
 def checkpoint_policy(path: str, config: MultiAgentConfig) -> ActionFn:
     from stable_baselines3 import PPO
 
-    wrapper = PursuerTrainingEnv(config=config)
-    model = PPO.load(path, env=wrapper, device="cpu")
+    model = PPO.load(path, device="cpu")  # team-level or shared-policy model
 
     def act(obs, env):
-        a, _ = model.predict(obs["pursuers"].flatten(), deterministic=True)
-        return np.asarray(a).reshape(env.num_pursuers, 2)
+        return predict_team_actions(model, obs["pursuers"], 2)
 
     return act
 

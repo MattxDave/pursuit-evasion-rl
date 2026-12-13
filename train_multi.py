@@ -164,6 +164,7 @@ def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
         policy_kwargs=policy_kwargs,
         tensorboard_log=str(log_dir / "tensorboard"),
         device=args.device,
+        seed=args.seed,  # also seeds every training game (game i gets seed + i)
     )
     
     # Callbacks
@@ -252,6 +253,7 @@ def train_evaders(config: MultiAgentConfig, args: argparse.Namespace):
         policy_kwargs=policy_kwargs,
         tensorboard_log=str(log_dir / "tensorboard"),
         device=args.device,
+        seed=args.seed,  # also seeds every training game (game i gets seed + i)
     )
     
     eval_callback = EvalCallback(
@@ -334,6 +336,7 @@ def train_alternating(config: MultiAgentConfig, args: argparse.Namespace):
         batch_size=config.training.batch_size,
         policy_kwargs=policy_kwargs,
         tensorboard_log=str(log_dir / "tensorboard_pursuers"),
+        seed=args.seed,
     )
     
     evader_model = PPO(
@@ -345,6 +348,7 @@ def train_alternating(config: MultiAgentConfig, args: argparse.Namespace):
         batch_size=config.training.batch_size,
         policy_kwargs=policy_kwargs,
         tensorboard_log=str(log_dir / "tensorboard_evaders"),
+        seed=args.seed,
     )
     
     # Alternating training loop
@@ -438,6 +442,8 @@ def main():
     parser.add_argument("--timesteps", type=int, default=None, help="Total timesteps")
     parser.add_argument("--n-envs", type=int, default=None, help="Number of parallel environments")
     parser.add_argument("--name", type=str, default="multi_agent", help="Experiment name")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Seed for the network and the training games (game i gets seed + i)")
     
     # Environment overrides (None = keep the tuned values in src/multi_config.py)
     parser.add_argument("--num-stations", type=int, default=None, help="Number of stations")

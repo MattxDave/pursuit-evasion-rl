@@ -1125,6 +1125,18 @@ def test_shared_policy():
                       "Agent index follows the environment order within a game")
     venv.close()
 
+    # Seeding: the same seed gives the same games, a different seed different ones
+    def first_obs(seed):
+        env = make_shared_vec_env(cfg, team="pursuers", n_games=2, seed=seed,
+                                  use_subprocess=False, monitor=False)
+        o = env.reset()
+        env.close()
+        return o
+    o_a, o_b, o_c = first_obs(11), first_obs(11), first_obs(12)
+    v.assert_true(np.allclose(o_a, o_b), "Same seed gives identical starting games")
+    v.assert_true(not np.allclose(o_a, o_c), "A different seed gives different games")
+    v.assert_true(not np.allclose(o_a[:4], o_a[4:]), "Each game in a run gets its own seed")
+
     # Captured evaders: zero observation, zero reward afterwards
     ev_env = TeamEnv(config=cfg, team="evaders")
     ev_env.reset(seed=5)

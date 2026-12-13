@@ -78,6 +78,8 @@ python train_multi.py --mode pursuers --preset quick --shared-policy --name shar
 python train_multi.py --mode evaders --shared-policy --team-reward-weight 0.3
 ```
 
+- `--seed N` seeds the network and every training game (game i gets N + i), for both
+  team-level and shared runs.
 - `--timesteps` still counts game steps; SB3's own step counter (and the steps/s printout)
   counts agent steps, so it runs 4x (pursuers) or 3x (evaders) faster.
 - Each agent's reward is `(1 - w) * own + w * team mean`, with `w` from

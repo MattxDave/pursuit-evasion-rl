@@ -40,6 +40,7 @@ from src.multi_environment import (
     PURSUER_MODE_NAMES,
     PURSUER_NUM_MODES,
 )
+from src.shared_policy import predict_team_actions
 
 MIN_FILE_AGE_S = 5.0  # a checkpoint younger than this may still be being written
 STEP_RE = re.compile(r"pursuer_model_(\d+)_steps\.zip$")
@@ -77,11 +78,12 @@ def load_model(paths: List[Path], env: PursuerTrainingEnv):
 
     for path in paths:
         try:
-            model = PPO.load(str(path), env=env, device="cpu")
+            model = PPO.load(str(path), device="cpu")
         except Exception as e:  # partial zip, version mismatch, ...
             print(f"  could not load {path.name}: {type(e).__name__}: {e}")
             continue
-        if model.action_space != env.action_space:
+        # Team-level model: whole-team action space. Shared-policy model: one pursuer's.
+        if model.action_space not in (env.action_space, env.multi_env.pursuer_action_space):
             print(f"  {path.name}: action space {model.action_space} does not match env {env.action_space}")
             continue
         return model, path
@@ -108,8 +110,8 @@ def run_episodes(model, env: PursuerTrainingEnv, episodes: int, deterministic: b
         steps = captures = redirects = 0
         done = False
         while not done:
-            action, _ = model.predict(obs, deterministic=deterministic)
-            action = np.asarray(action).reshape(n, 2)
+            action = predict_team_actions(model, np.asarray(obs).reshape(n, -1), 2,
+                                          deterministic=deterministic)
             for i in range(n):
                 chosen[i][int(action[i, 0])] += 1
             obs, _, term, trunc, info = env.step(action.reshape(-1))
