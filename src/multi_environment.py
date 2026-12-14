@@ -20,6 +20,13 @@ from .multi_agents import (
     FlockController,
 )
 from .geometry import unit_vector
+from .comms import SimPubSub, RadioLink, KnownEvader
+
+# Radio topics (src/comms.py)
+TOPIC_PURSUER_THREATS = "pursuers/threats"
+TOPIC_EVADER_FLOCK = "evaders/flock"
+# Radar contacts are kept this long after losing sight (SmartPursuer.scan_radar)
+RADAR_MEMORY_S = 2.0
 
 
 # ===== Pursuer RL decision encoding (decision_mode == "rl") =====
@@ -78,9 +85,18 @@ class MultiAgentPursuitEnv(gym.Env):
         self.pursuer_cfg = self.config.pursuer
         self.evader_cfg = self.config.evader
         self.flock_cfg = self.config.flock
+        self.comms_cfg = self.config.comms
+        if self.comms_cfg.sensing not in ("full", "radar"):
+            raise ValueError(f"comms.sensing must be 'full' or 'radar', got {self.comms_cfg.sensing!r}")
+        self._radar_sensing = self.comms_cfg.sensing == "radar"
         
         # Random state
         self.rng = np.random.default_rng()
+        # Radio: broker on the game clock, its own seeded rng for message loss
+        # (separate from self.rng so turning loss on leaves the rest of the game's
+        # random draws alone). Events are only recorded when someone draws them.
+        self.bus = SimPubSub(record_events=False)
+        self.comms_rng = np.random.default_rng()
         
         # Calculate total agents
         self.num_pursuers = self.station_cfg.num_stations * self.station_cfg.pursuers_per_station
@@ -96,7 +112,8 @@ class MultiAgentPursuitEnv(gym.Env):
         # [own state one-hot: guarding, intercepting, returning, recharging] +
         # [own station capture_progress]
         # Total: 6 + 12 + 3 + 2 + 4 + 1 = 28
-        pursuer_obs_dim = 28
+        # comms.enabled adds [from_radio, age] for each of the 3 evader slots: 34
+        pursuer_obs_dim = 28 + (6 if self.comms_cfg.enabled else 0)
         
         # Pursuer decision mode: "rl" = policy chooses guard/return/chase,
         # "heuristic" = decide_action() state machine with [throttle, nudge] Box actions
@@ -304,15 +321,69 @@ class MultiAgentPursuitEnv(gym.Env):
             formation_spacing=self.flock_cfg.formation_spacing,
         )
     
-    def _nearest_evaders(self, pursuer: SmartPursuer) -> List[SmartEvader]:
+    def _connect_radios(self):
+        """Fresh broker, one radio link per agent (called from reset)."""
+        self.bus.reset()
+        c = self.comms_cfg
+        for p in self.pursuers:
+            p.radio = RadioLink(
+                bus=self.bus, inbox=self.bus.subscribe(TOPIC_PURSUER_THREATS, p.pursuer_id),
+                agent_id=p.pursuer_id, topic=TOPIC_PURSUER_THREATS,
+                delay=c.threat_delay, ttl=c.threat_ttl, comm_range=p.comm_range,
+                drop_prob=c.drop_prob, rng=self.comms_rng,
+            )
+        for e in self.evaders:
+            e.radio = RadioLink(
+                bus=self.bus, inbox=self.bus.subscribe(TOPIC_EVADER_FLOCK, e.evader_id),
+                agent_id=e.evader_id, topic=TOPIC_EVADER_FLOCK,
+                delay=0.0, ttl=c.flock_ttl, comm_range=e.comm_range,
+            )
+    
+    def _known_evaders(self, pursuer: SmartPursuer) -> List[KnownEvader]:
+        """
+        Radar-only sensing: what this pursuer believes. Its own radar contacts
+        (kept RADAR_MEMORY_S after losing sight) plus, with comms enabled, its
+        teammates' radio reports; the more recent sighting wins. Captures are
+        public, so captured evaders are dropped.
+        """
+        now = self.current_time
+        gone = {e.evader_id for e in self.evaders if e.is_captured or e.is_at_goal}
+        known: Dict[int, KnownEvader] = {}
+        for eid, c in pursuer.radar_contacts.items():
+            if eid in gone:
+                continue
+            known[eid] = KnownEvader(
+                evader_id=eid, position=c.position, velocity=c.velocity, seen_at=c.time_detected,
+                from_radio=False, age=float(np.clip((now - c.time_detected) / RADAR_MEMORY_S, 0.0, 1.0)),
+            )
+        if self.comms_cfg.enabled:
+            for eid, m in pursuer.radio_reports.items():
+                if eid in gone:
+                    continue
+                seen = float(m.payload['seen_at'])
+                if eid in known and known[eid].seen_at >= seen:
+                    continue
+                known[eid] = KnownEvader(
+                    evader_id=eid, position=np.asarray(m.payload['position'], dtype=np.float32),
+                    velocity=np.asarray(m.payload['velocity'], dtype=np.float32), seen_at=seen,
+                    from_radio=True, age=m.age_fraction(now),
+                )
+        return [known[k] for k in sorted(known)]
+    
+    def _nearest_evaders(self, pursuer: SmartPursuer) -> List:
         """
         Active (non-captured) evaders sorted by distance to this pursuer.
+        Under radar-only sensing: the evaders it knows of (KnownEvader), at
+        their believed positions.
         
         Single source of truth for the "nearest 3" ordering used by both the
         pursuer observation and the RL chase_1/2/3 action decode, so the policy
         always targets the evader it saw in that observation slot.
         """
-        active = [e for e in self.evaders if not e.is_captured]
+        if self._radar_sensing:
+            active = self._known_evaders(pursuer)
+        else:
+            active = [e for e in self.evaders if not e.is_captured]
         active.sort(key=lambda e: np.linalg.norm(e.position - pursuer.position))
         return active
     
@@ -363,6 +434,17 @@ class MultiAgentPursuitEnv(gym.Env):
         
         # Own station under attack? (1)
         obs.append(station.capture_progress if station is not None else 0.0)
+        
+        # Radio (6, comms.enabled only): per evader slot [from_radio, age].
+        # Age is 0 for a fresh sighting and 1 when it is about to be forgotten.
+        # Always 0 under full sensing, where every slot is the live truth.
+        if self.comms_cfg.enabled:
+            for i in range(3):
+                e = nearest[i] if i < len(nearest) else None
+                if isinstance(e, KnownEvader):
+                    obs.extend([1.0 if e.from_radio else 0.0, e.age])
+                else:
+                    obs.extend([0.0, 0.0])
         
         return np.array(obs, dtype=np.float32)
     
@@ -520,8 +602,13 @@ class MultiAgentPursuitEnv(gym.Env):
     def _update_pursuer_states(self):
         """Update pursuer state machines based on situation."""
         for pursuer in self.pursuers:
+            known = None
+            if self._radar_sensing:
+                pursuer.scan_radar(self.evaders, self.current_time)
+                known = self._known_evaders(pursuer)
             action_type, target_id = pursuer.decide_action(
-                self.stations, self.evaders, self.pursuers, self.current_time
+                self.stations, self.evaders, self.pursuers, self.current_time,
+                known_evaders=known,
             )
             
             if action_type == 'guard':
@@ -544,7 +631,7 @@ class MultiAgentPursuitEnv(gym.Env):
         
         # Broadcast threat to partner
         if target_id in pursuer.radar_contacts:
-            pursuer.broadcast_threat(pursuer.radar_contacts[target_id], self.pursuers)
+            pursuer.broadcast_threat(pursuer.radar_contacts[target_id], self.pursuers, now=self.current_time)
     
     def _threatening_evaders(self) -> List[SmartEvader]:
         """Active evaders within intercept_priority_distance of any active station."""
@@ -602,6 +689,10 @@ class MultiAgentPursuitEnv(gym.Env):
                     e for e in unclaimed
                     if np.linalg.norm(e.position - p.position) <= redirect_range
                 ]
+                if self._radar_sensing:
+                    # Only redirect to an evader this pursuer knows about
+                    known_ids = {k.evader_id for k in self._known_evaders(p)}
+                    in_range = [e for e in in_range if e.evader_id in known_ids]
                 if not in_range:
                     continue  # no reachable alternative: leave on original target
                 new_target = min(in_range, key=lambda e: np.linalg.norm(e.position - p.position))
@@ -922,6 +1013,7 @@ class MultiAgentPursuitEnv(gym.Env):
         
         if seed is not None:
             self.rng = np.random.default_rng(seed)
+            self.comms_rng = np.random.default_rng([seed, 1])
         
         # Reset counters
         self.step_count = 0
@@ -951,6 +1043,7 @@ class MultiAgentPursuitEnv(gym.Env):
         # Create agents
         self._create_pursuers()
         self._create_evaders()
+        self._connect_radios()
         
         obs = self._get_observations()
         
@@ -988,6 +1081,13 @@ class MultiAgentPursuitEnv(gym.Env):
         for evader in self.evaders:
             evader.chasing_pursuers.clear()
         
+        # Radio, part 1: drop expired messages, pursuers read their inboxes.
+        # A message is never read in the step it was sent (reads come first).
+        self.bus.purge_expired(self.current_time)
+        if self.comms_cfg.enabled:
+            for pursuer in self.pursuers:
+                pursuer.read_radio(self.current_time)
+        
         # Decide pursuer modes: RL policy or decide_action() state machine.
         # Either path sets pursuer.state / target_evader_id and marks chased evaders.
         self._last_policy_modes[:] = -1
@@ -1022,10 +1122,10 @@ class MultiAgentPursuitEnv(gym.Env):
         # Evaders share threat info with flock and process messages
         for evader in self.evaders:
             if not evader.is_captured:
-                evader.share_threat_info(self.evaders)
+                evader.share_threat_info(self.evaders, now=self.current_time)
         for evader in self.evaders:
             if not evader.is_captured:
-                evader.process_flock_messages()
+                evader.process_flock_messages(now=self.current_time)
         
         # Execute pursuer actions
         for i, pursuer in enumerate(self.pursuers):
@@ -1083,6 +1183,14 @@ class MultiAgentPursuitEnv(gym.Env):
         # Check evader captures (by pursuers)
         captured = self._check_captures()
         
+        # Radio, part 2: each pursuer reports what its radar saw this step
+        if self.comms_cfg.enabled:
+            for pursuer in self.pursuers:
+                for eid, contact in pursuer.radar_contacts.items():
+                    if eid in captured or contact.time_detected < self.current_time - 1e-6:
+                        continue
+                    pursuer.broadcast_threat(contact, self.pursuers, now=self.current_time)
+        
         # Check station captures (by evaders)
         stations_captured = self._check_station_captures()
         reached_goal = stations_captured  # For reward compatibility
@@ -1126,7 +1234,10 @@ class MultiAgentPursuitEnv(gym.Env):
             'evader_roles': [e.role.name for e in self.evaders],
             'pursuer_decision': 'rl' if use_policy else 'heuristic',
             'pursuer_redirects': pursuer_redirects,
+            'comms_stats': dict(self.bus.stats),
         }
+        if self.bus.record_events:
+            info['comms'] = self.bus.pop_events()
         
         # Return single reward value for compatibility (sum of all)
         total_reward = float(pursuer_rewards.sum() + evader_rewards.sum())

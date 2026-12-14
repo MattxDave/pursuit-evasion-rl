@@ -102,8 +102,30 @@ class FlockConfig:
     leader_rotation: bool = True            # Rotate leader role
     
     # Communication protocol
-    threat_broadcast_delay: float = 0.2     # Delay before threat broadcast (seconds)
+    threat_broadcast_delay: float = 0.2     # Unused: pursuer radio delay is comms.threat_delay
     decoy_assignment_method: str = "nearest"  # nearest, random, designated
+
+
+@dataclass
+class CommsConfig:
+    """
+    Simulated radio between agents (src/comms.py, a broker on the game clock).
+
+    Pursuer threat reports always travel through the broker. These switches
+    decide whether anyone can use them:
+    - sensing "full": pursuers see every evader's true position (the original game).
+      "radar": a pursuer only knows evaders on its own radar (kept 2 s after
+      losing sight) plus, when enabled, its teammates' radio reports.
+    - enabled: pursuers read their inbox. The heuristic acts on reports, and the
+      pursuer observation gains 6 numbers (28 to 34): for each of the 3 evader
+      slots, whether it came from the radio and how old it is.
+    """
+    enabled: bool = False
+    sensing: str = "full"                   # "full" or "radar"
+    threat_delay: float = 0.2               # seconds from publish to readable
+    threat_ttl: float = 1.0                 # seconds a report stays readable
+    drop_prob: float = 0.0                  # chance each receiver loses a report
+    flock_ttl: float = 0.3                  # evader flock messages (read the same step)
 
 
 @dataclass
@@ -197,6 +219,7 @@ class MultiAgentConfig:
     pursuer: PursuerConfig = field(default_factory=PursuerConfig)
     evader: EvaderConfig = field(default_factory=EvaderConfig)
     flock: FlockConfig = field(default_factory=FlockConfig)
+    comms: CommsConfig = field(default_factory=CommsConfig)
     pursuer_rewards: PursuerRewardConfig = field(default_factory=PursuerRewardConfig)
     evader_rewards: EvaderRewardConfig = field(default_factory=EvaderRewardConfig)
     training: TrainingConfig = field(default_factory=TrainingConfig)
@@ -244,6 +267,7 @@ class MultiAgentConfig:
             pursuer=PursuerConfig(**data.get("pursuer", {})),
             evader=EvaderConfig(**data.get("evader", {})),
             flock=FlockConfig(**data.get("flock", {})),
+            comms=CommsConfig(**data.get("comms", {})),
             pursuer_rewards=PursuerRewardConfig(**data.get("pursuer_rewards", {})),
             evader_rewards=EvaderRewardConfig(**data.get("evader_rewards", {})),
             training=TrainingConfig(**data.get("training", {})),

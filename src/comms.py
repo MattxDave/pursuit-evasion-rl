@@ -297,3 +297,50 @@ class SimPubSub:
                 sender=msg.sender, receiver=receiver,
                 deliver_at=msg.deliver_at, expires_at=msg.expires_at,
             ))
+
+
+@dataclass
+class RadioLink:
+    """
+    One agent's connection to one topic: its inbox plus its sending settings.
+    The environment builds these at reset and hands them to the agents, so the
+    agent code only calls ``send`` and ``receive``.
+    """
+
+    bus: SimPubSub
+    inbox: Inbox
+    agent_id: Hashable
+    topic: str
+    delay: float = 0.0
+    ttl: Optional[float] = None
+    comm_range: Optional[float] = None
+    drop_prob: float = 0.0
+    rng: Optional[np.random.Generator] = None
+
+    def send(self, payload: Any, now: float, sender_pos: Optional[np.ndarray]) -> int:
+        return self.bus.publish(
+            self.topic, payload, now=now, sender=self.agent_id, sender_pos=sender_pos,
+            delay=self.delay, ttl=self.ttl, comm_range=self.comm_range,
+            drop_prob=self.drop_prob, rng=self.rng,
+        )
+
+    def receive(self, now: float, receiver_pos: Optional[np.ndarray]) -> List[Message]:
+        return self.inbox.drain(now, receiver_pos)
+
+
+@dataclass
+class KnownEvader:
+    """
+    What one pursuer believes about one evader under radar-only sensing: the
+    last position and velocity it saw on its own radar or heard on the radio.
+    Has the attributes decide_action() reads from a real SmartEvader.
+    """
+
+    evader_id: int
+    position: np.ndarray
+    velocity: np.ndarray
+    seen_at: float                       # game time the position was measured
+    from_radio: bool = False
+    age: float = 0.0                     # 0 = fresh, 1 = about to be forgotten
+    is_captured: bool = False
+    is_at_goal: bool = False

@@ -1161,6 +1161,148 @@ def test_comms_broker():
     return v
 
 
+def _comms_env(enabled=True, sensing="radar", drop=0.0, decision="rl", n_stations=2):
+    cfg = get_default_multi_config()
+    cfg.comms.enabled = enabled
+    cfg.comms.sensing = sensing
+    cfg.comms.drop_prob = drop
+    cfg.pursuer.decision_mode = decision
+    cfg.station.num_stations = n_stations
+    return MultiAgentPursuitEnv(cfg, train_pursuers=(decision == "rl"), train_evaders=False)
+
+
+def test_comms_in_env():
+    """Radio wired into the game: delays, observation block, radar-only sensing."""
+    print("\n[Testing Comms In Environment...]")
+    v = LogicValidator()
+    from src.comms import KnownEvader
+    from src.multi_environment import TOPIC_EVADER_FLOCK, TOPIC_PURSUER_THREATS
+
+    # Default config: comms off, full sensing, 28 inputs, but messages already use the broker
+    env = _comms_env(enabled=False, sensing="full", decision="heuristic")
+    obs, _ = env.reset(seed=3)
+    v.assert_true(obs["pursuers"].shape[1] == 28, "Comms off keeps the 28-number pursuer observation")
+    v.assert_true(all(p.radio is not None for p in env.pursuers) and all(e.radio is not None for e in env.evaders),
+                  "Every agent gets a radio link at reset")
+    for _ in range(200):
+        obs, r, term, trunc, info = env.step({})
+        if term or trunc:
+            break
+    v.assert_true(info["comms_stats"]["sent"] > 0, "Threat and flock messages go through the broker",
+                  str(info["comms_stats"]))
+
+    # Comms on: 34 inputs; empty block when nothing is known
+    env = _comms_env(enabled=True, sensing="radar")
+    obs, _ = env.reset(seed=3)
+    v.assert_true(obs["pursuers"].shape == (4, 34) and env.observation_space["pursuers"].shape == (4, 34),
+                  "Comms on gives 34 inputs per pursuer")
+    p0 = env.pursuers[0]
+    p0.radar_contacts.clear()
+    o = env._get_pursuer_observation(p0)
+    v.assert_true(np.allclose(o[6:18], 0) and np.allclose(o[28:], 0),
+                  "Radar-only pursuer that sees nothing has empty evader slots and radio block")
+
+    # Radar-only: slots hold only evaders within radar range
+    env = _comms_env(enabled=False, sensing="radar")
+    env.reset(seed=3)
+    p = env.pursuers[0]
+    for e in env.evaders:
+        e.position = p.position + np.array([70.0, 0.0], dtype=np.float32)
+    env.evaders[1].position = p.position + np.array([10.0, 0.0], dtype=np.float32)
+    p.radar_contacts.clear()
+    p.scan_radar(env.evaders, env.current_time)
+    known = env._nearest_evaders(p)
+    v.assert_true([k.evader_id for k in known] == [1] and isinstance(known[0], KnownEvader),
+                  "Radar-only pursuer knows only the evader on its radar", str([k.evader_id for k in known]))
+
+    # A radio report becomes readable exactly 2 steps (0.2 s) later, then fills a slot flagged as radio
+    env = _comms_env(enabled=True, sensing="radar")
+    env.reset(seed=3)
+    sender, receiver = env.pursuers[0], env.pursuers[1]
+    receiver.position = sender.position + np.array([20.0, 0.0], dtype=np.float32)
+    from src.multi_agents import RadarContact
+    target = env.evaders[2]
+    contact = RadarContact(evader_id=2, position=target.position.copy(), velocity=target.velocity.copy(),
+                           distance=1.0, time_detected=env.current_time)
+    sender.broadcast_threat(contact, env.pursuers, now=env.current_time)
+    reads = []
+    for k in range(3):
+        env.current_time += env.arena_cfg.dt
+        receiver.read_radio(env.current_time)
+        reads.append(2 in receiver.radio_reports)
+    v.assert_true(reads == [False, True, True], "Report is read 0.2 s after it was sent", str(reads))
+    receiver.radar_contacts.pop(2, None)
+    slots = env._nearest_evaders(receiver)
+    rk = next((k for k in slots if k.evader_id == 2), None)
+    v.assert_true(rk is not None and rk.from_radio and 0.0 < rk.age < 0.2,
+                  "Radio report fills a slot, marked as radio, with a small age",
+                  "" if rk is None else f"age {rk.age:.2f}")
+    ages = []
+    for k in range(9):
+        env.current_time += env.arena_cfg.dt
+        receiver.read_radio(env.current_time)
+        rk = next((k for k in env._nearest_evaders(receiver) if k.evader_id == 2 and k.from_radio), None)
+        ages.append(None if rk is None else round(rk.age, 2))
+    v.assert_true(all(a is not None for a in ages[:7]) and ages[:7] == sorted(ages[:7]) and ages[-1] is None,
+                  "Report age rises towards 1, then the report is forgotten", str(ages))
+
+    # Same seed, same game, with 20% message loss and radar-only sensing
+    def fingerprint(seed):
+        env = _comms_env(enabled=True, sensing="radar", drop=0.2)
+        obs, _ = env.reset(seed=seed)
+        rng = np.random.default_rng(seed)
+        acc = 0.0
+        for _ in range(300):
+            obs, r, term, trunc, info = env.step({"pursuers": rng.integers(0, 5, size=(4, 2))})
+            acc += float(obs["pursuers"].sum()) + float(r["pursuers"].sum())
+            if term or trunc:
+                break
+        return acc, info["comms_stats"]
+    a, b = fingerprint(5), fingerprint(5)
+    v.assert_true(a == b and a[1]["lost"] > 0, "Same seed replays the same game and the same lost messages",
+                  str(a[1]))
+
+    # Viewer events only when asked for
+    env = _comms_env(enabled=True, sensing="radar")
+    env.reset(seed=1)
+    _, _, _, _, info = env.step({"pursuers": np.zeros((4, 2), dtype=np.int64)})
+    v.assert_true("comms" not in info, "No event list in training")
+    env.bus.record_events = True
+    kinds = set()
+    for _ in range(40):
+        _, _, term, trunc, info = env.step({"pursuers": np.zeros((4, 2), dtype=np.int64)})
+        kinds |= {e.kind for e in info["comms"]}
+        if term or trunc:
+            break
+    v.assert_true({"sent", "delivered"} <= kinds, "Viewer gets sent and delivered events", str(kinds))
+
+    # Heuristic pursuers run under radar-only sensing with and without radio
+    for enabled in (False, True):
+        env = _comms_env(enabled=enabled, sensing="radar", decision="heuristic")
+        env.reset(seed=2)
+        ok = True
+        try:
+            for _ in range(300):
+                _, _, term, trunc, _ = env.step({})
+                if term or trunc:
+                    break
+        except Exception as ex:  # noqa: BLE001
+            ok = False
+            print(ex)
+        v.assert_true(ok, f"Heuristic runs with radar-only sensing, comms {'on' if enabled else 'off'}")
+
+    # Shared policy picks up the 34-number observation
+    from src.shared_policy import make_shared_vec_env
+    cfg = get_default_multi_config()
+    cfg.comms.enabled = True
+    cfg.comms.sensing = "radar"
+    venv = make_shared_vec_env(cfg, team="pursuers", n_games=1, seed=0, use_subprocess=False)
+    o = venv.reset()
+    v.assert_true(o.shape == (4, 34), "Shared policy sees 34 inputs per pursuer with comms on", str(o.shape))
+    venv.close()
+    return v
+
+
 def test_shared_policy():
     """Parameter sharing: one network per agent instead of one per team (src/shared_policy.py)."""
     print("\n[Testing Shared Policy...]")
@@ -1296,6 +1438,7 @@ def run_all_tests():
     all_validators.append(test_edge_cases())
     all_validators.append(test_shared_policy())
     all_validators.append(test_comms_broker())
+    all_validators.append(test_comms_in_env())
     
     # Combine results
     combined = LogicValidator()
