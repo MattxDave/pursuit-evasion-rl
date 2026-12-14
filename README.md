@@ -92,6 +92,39 @@ python train_multi.py --mode evaders --shared-policy --team-reward-weight 0.3
 CLI overrides such as `--arena-radius` only apply when passed; otherwise the
 tuned values in `src/multi_config.py` are used.
 
+#### Radio between pursuers (`src/comms.py`)
+
+Agents talk through `SimPubSub`, a publish/subscribe broker that runs on the game
+clock (a synchronous version of K. Mbale's asyncio `AsyncPubSub`, with the same
+topics, time-to-live and retained messages). A threat report published at time t
+is readable from t + delay until t + delay + ttl, only within the sender's radio
+range, and can be lost at random using a seeded generator, so a seed always
+replays the same messages.
+
+| Setting (`config.comms`) | CLI | Default | Effect |
+| --- | --- | --- | --- |
+| `sensing` | `--sensing full\|radar` | `full` | `full`: pursuers see every evader (the original game). `radar`: a pursuer only knows evaders on its own radar (kept 2 s after losing sight) plus radio reports |
+| `enabled` | `--comms` | off | Pursuers read their inbox, report their radar contacts every step, and get 6 more inputs (28 to 34): for each evader slot, whether it came from the radio and how old it is |
+| `threat_delay` | `--comms-delay` | 0.2 s | Time from publish to readable |
+| `threat_ttl` | | 1.0 s | How long a report stays readable |
+| `drop_prob` | `--comms-loss` | 0 | Chance each receiver loses a report |
+
+With the defaults, games play out exactly as before the radio existed. Radar-only
+sensing changes the RL observation, the chase decode, claim arbitration and the
+heuristic `decide_action()`. Movement still steers towards the chased evader's true
+position, so the limited sight applies to who to chase, not how.
+
+```bash
+python train_multi.py --mode pursuers --preset quick --shared-policy --sensing radar --comms --seed 0
+python simulate_multi.py --preset quick --seed 3 --sensing radar --comms --comms-overlay --save-video radio.gif
+```
+
+`--comms-overlay` (and `C` in the live view) draws reports in flight as dashed lines,
+a ring when a report tells a pursuer about an evader its own radar is not showing, and
+a grey dot where a report expired unread. `info['comms_stats']` holds the episode's
+counts every step; `info['comms']` lists the step's events once the overlay (or
+`env.bus.record_events = True`) asks for them.
+
 ### Simulation
 
 Both simulators share one renderer (`src/tactical_viz.py`), styled as a tactical operations display:
