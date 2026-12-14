@@ -81,6 +81,8 @@ class CommsEvent:
     receiver: Optional[Hashable] = None
     deliver_at: Optional[float] = None
     expires_at: Optional[float] = None
+    sender_pos: Optional[np.ndarray] = None
+    payload: Any = None                   # the receiver's copy (not copied again)
 
 
 class Inbox:
@@ -160,6 +162,13 @@ class SimPubSub:
     # ----- lifecycle -----
     def _reset_stats(self) -> None:
         self.stats = {"sent": 0, "delivered": 0, "expired": 0, "lost": 0, "out_of_range": 0}
+        self.topic_stats: Dict[str, Dict[str, int]] = {}
+
+    def stats_for(self, topic: str) -> Dict[str, int]:
+        """Episode counts for one topic (all zero if nothing happened on it)."""
+        base = {k: 0 for k in self.stats}
+        base.update(self.topic_stats.get(topic, {}))
+        return base
 
     def reset(self) -> None:
         """Forget every subscription, message, retained value and statistic."""
@@ -291,11 +300,14 @@ class SimPubSub:
 
     def _log(self, kind: str, now: float, msg: Message, receiver: Optional[Hashable]) -> None:
         self.stats[kind] = self.stats.get(kind, 0) + 1
+        ts = self.topic_stats.setdefault(msg.topic, {})
+        ts[kind] = ts.get(kind, 0) + 1
         if self.record_events:
             self._events.append(CommsEvent(
                 kind=kind, time=now, msg_id=msg.msg_id, topic=msg.topic,
                 sender=msg.sender, receiver=receiver,
                 deliver_at=msg.deliver_at, expires_at=msg.expires_at,
+                sender_pos=msg.sender_pos, payload=msg.payload,
             ))
 
 

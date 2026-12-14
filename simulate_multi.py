@@ -31,6 +31,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.multi_config import (
+    add_comms_args,
+    apply_comms_args,
     MultiAgentConfig,
     get_default_multi_config,
     get_quick_pursuer_training_config,
@@ -70,8 +72,10 @@ class EliteMultiAgentSimulator:
         evader_model_path: Optional[str] = None,
         fullscreen: bool = False,
         record_video: bool = False,
+        comms_overlay: bool = False,
     ):
         self.config = config
+        self.comms_overlay = comms_overlay
         self.vcfg = VisualConfig()
         self.record_video = record_video
         self.fullscreen = fullscreen
@@ -134,7 +138,7 @@ class EliteMultiAgentSimulator:
     ) -> Dict[str, Any]:
         obs, _ = self.env.reset(seed=seed)
         if self.renderer is None:
-            self.renderer = TacticalRenderer(self.env)
+            self.renderer = TacticalRenderer(self.env, comms_overlay=self.comms_overlay)
         else:
             self.renderer.reset_episode()
 
@@ -258,7 +262,7 @@ def build_config(args) -> MultiAgentConfig:
         config.evader.num_evaders = args.num_evaders
     if args.arena_radius is not None:
         config.arena.radius = args.arena_radius
-    return config
+    return apply_comms_args(config, args)
 
 
 def main():
@@ -278,6 +282,8 @@ def main():
     parser.add_argument("--num-stations", type=int, default=None)
     parser.add_argument("--num-evaders", type=int, default=None)
     parser.add_argument("--arena-radius", type=float, default=None)
+    parser.add_argument("--comms-overlay", action="store_true", help="Draw pursuer radio traffic")
+    add_comms_args(parser)
     args = parser.parse_args()
 
     config = build_config(args)
@@ -287,6 +293,7 @@ def main():
         evader_model_path=args.evader_model,
         fullscreen=args.fullscreen,
         record_video=args.save_video is not None,
+        comms_overlay=args.comms_overlay,
     )
     try:
         if args.episodes == 1:

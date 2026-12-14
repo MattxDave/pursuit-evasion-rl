@@ -1003,6 +1003,31 @@ def test_visuals_smoke():
             "Mode changes are logged as events",
             f"events {[e[1] for e in renderer.log.events]}"
         )
+
+        # Radio overlay under radar-only sensing: draws, logs radio lines, counts traffic
+        cfg = get_quick_pursuer_training_config()
+        cfg.comms.enabled = True
+        cfg.comms.sensing = "radar"
+        cenv = MultiAgentPursuitEnv(config=cfg)
+        cenv.reset(seed=3)
+        crend = TacticalRenderer(cenv, comms_overlay=True)
+        lines_seen = 0
+        for k in range(60):
+            _, _, term, trunc, info = cenv.step({'pursuers': np.tile([PURSUER_MODE_CHASE_FIRST, 2], (n, 1)),
+                                                 'evaders': None})
+            crend.observe(info)
+            crend.draw_arena(ax_main)
+            lines_seen = max(lines_seen, sum(1 for l in ax_main.lines if l.get_linestyle() == '--'))
+            crend.draw_legend(ax_legend)
+            fig.canvas.draw()
+            if term or trunc:
+                break
+        v.assert_true(lines_seen > 0 and cenv.bus.stats_for("pursuers/threats")["delivered"] > 0,
+                      "Radio overlay draws in-flight messages as dashed lines",
+                      f"dashed lines {lines_seen}")
+        v.assert_true(any("->" in e[1] for e in crend.log.events),
+                      "Radio reports that add information are logged",
+                      f"events {[e[1] for e in crend.log.events]}")
     except Exception as exc:  # any drawing error is a test failure, not a crash
         v.errors.append(f"✗ Renderer raised: {type(exc).__name__}: {exc}")
     finally:

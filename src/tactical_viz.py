@@ -178,6 +178,88 @@ class ParticleSystem:
                        alpha=alpha, edgecolors='none', zorder=16)
 
 
+class CommsOverlay:
+    """
+    Pursuer radio traffic (src/comms.py) for the arena: messages in flight as
+    dashed lines, a ring on a pursuer when a report tells it about an evader its
+    own radar is not showing, a grey dot where a report expired unread, and log
+    lines. Reads the broker and info['comms']; changes nothing in the game.
+    """
+
+    TOPIC = "pursuers/threats"
+    RING_FRAMES = 10
+    DOT_FRAMES = 12
+    LOG_EVERY_S = 2.0          # one log line per (receiver, evader) at most this often
+
+    def __init__(self):
+        self.rings: Dict[int, int] = {}                     # pursuer_id -> frames left
+        self.dots: List[List] = []                          # [position, frames left]
+        self._last_logged: Dict[Tuple[int, int], float] = {}
+
+    def clear(self):
+        self.rings.clear()
+        self.dots.clear()
+        self._last_logged.clear()
+
+    def observe(self, env, events, log: "EventLog", vcfg: "VisualConfig"):
+        t = env.current_time
+        by_id = {p.pursuer_id: p for p in env.pursuers}
+        for ev in events or []:
+            if ev.topic != self.TOPIC or ev.receiver not in by_id:
+                continue
+            rx = by_id[ev.receiver]
+            eid = ev.payload.get('evader_id') if isinstance(ev.payload, dict) else None
+            if ev.kind == 'delivered':
+                own = rx.radar_contacts.get(eid)
+                if own is not None and own.time_detected >= t - 1e-6:
+                    continue                                  # its own radar already shows it
+                self.rings[rx.pursuer_id] = self.RING_FRAMES
+                key = (rx.pursuer_id, eid)
+                if t - self._last_logged.get(key, -1e9) >= self.LOG_EVERY_S:
+                    self._last_logged[key] = t
+                    log.add(t, f"P{ev.sender} -> P{rx.pursuer_id}  E{eid} "
+                               f"({ev.deliver_at - ev.payload.get('seen_at', ev.deliver_at):.1f} s old)",
+                            vcfg.PURSUER_GUARD)
+            elif ev.kind == 'expired':
+                self.dots.append([rx.position.copy(), self.DOT_FRAMES])
+
+    def draw(self, ax, env, vcfg: "VisualConfig", body: float):
+        t = env.current_time
+        # In flight: one dashed line per sender -> receiver pair with a report still
+        # delayed (receiver in range), fading as the newest one nears delivery
+        by_id = {p.pursuer_id: p for p in env.pursuers}
+        for p in env.pursuers:
+            if p.radio is None:
+                continue
+            newest: Dict[int, float] = {}
+            for m in p.radio.inbox.peek():
+                if m.is_due(t) or m.sender_pos is None or m.sender not in by_id:
+                    continue
+                if np.linalg.norm(p.position - m.sender_pos) > p.comm_range:
+                    continue
+                span = max(m.deliver_at - m.sent_at, 1e-6)
+                frac = float(np.clip((t - m.sent_at) / span, 0.0, 1.0))
+                newest[m.sender] = min(newest.get(m.sender, 1.0), frac)
+            for sid, frac in newest.items():
+                src = by_id[sid].position
+                ax.plot([src[0], p.position[0]], [src[1], p.position[1]],
+                        color=vcfg.PURSUER_GUARD, linewidth=0.8, linestyle=(0, (3, 3)),
+                        alpha=0.7 - 0.45 * frac, zorder=9)
+        for pid, left in list(self.rings.items()):
+            p = env.pursuers[pid]
+            grow = 1.0 - left / self.RING_FRAMES
+            ax.add_patch(Circle(tuple(p.position), body * (1.6 + 2.2 * grow), fill=False,
+                                edgecolor=vcfg.PURSUER_GUARD, linewidth=0.9, alpha=0.8 * (1 - grow), zorder=12))
+            self.rings[pid] = left - 1
+            if left <= 1:
+                del self.rings[pid]
+        for d in self.dots:
+            ax.add_patch(Circle(tuple(d[0]), body * 0.45, facecolor=vcfg.EVADER_CAPTURED,
+                                edgecolor='none', alpha=0.9 * d[1] / self.DOT_FRAMES, zorder=12))
+            d[1] -= 1
+        self.dots = [d for d in self.dots if d[1] > 0]
+
+
 # =============================================================================
 # Renderer
 # =============================================================================
@@ -198,8 +280,11 @@ class TacticalRenderer:
     CAM_SMOOTH = 0.12         # per-frame exponential smoothing of the camera
 
     def __init__(self, env, vcfg: Optional[VisualConfig] = None, trail_len: int = 25,
-                 auto_frame: bool = True):
+                 auto_frame: bool = True, comms_overlay: bool = False):
         self.env = env
+        self.comms = CommsOverlay()
+        self.comms_overlay = False
+        self.set_comms_overlay(comms_overlay)
         self.vcfg = vcfg or VisualConfig()
         self.R = float(env.arena_cfg.radius)
         self.body = max(1.0, self.R * 0.016)           # track symbol radius in metres
@@ -218,8 +303,18 @@ class TacticalRenderer:
         self.reset_episode()
 
     # ---------------------------------------------------------------- state
+    def set_comms_overlay(self, on: bool):
+        """Show radio traffic. Turns on event recording in the environment's broker."""
+        self.comms_overlay = bool(on)
+        bus = getattr(self.env, 'bus', None)
+        if bus is not None and on:
+            bus.record_events = True
+        if not on:
+            self.comms.clear()
+
     def reset_episode(self):
         env = self.env
+        self.comms.clear()
         self.trails_p.clear()
         self.trails_e.clear()
         self.particles.particles.clear()
@@ -246,6 +341,8 @@ class TacticalRenderer:
         redirects = int(info.get('pursuer_redirects', 0))
         self.redirects_total += redirects
         hold = int(0.5 / env.arena_cfg.dt)
+        if self.comms_overlay:
+            self.comms.observe(env, info.get('comms'), self.log, vcfg)
 
         for p in env.pursuers:
             pid = p.pursuer_id
@@ -365,6 +462,8 @@ class TacticalRenderer:
         for i in range(env.num_evaders):
             self.trails_e.draw(ax, i, zorder=8)
 
+        if self.comms_overlay:
+            self.comms.draw(ax, env, vcfg, self.body)
         claims = self._draw_target_links(ax)
         for e in env.evaders:
             self._draw_evader(ax, e, claims.get(e.evader_id, []))
@@ -455,6 +554,9 @@ class TacticalRenderer:
                     cx, cy = pos[0] + sx * r, pos[1] + sy * r
                     ax.plot([cx, cx - sx * L], [cy, cy], color=color, linewidth=0.9, zorder=zorder)
                     ax.plot([cx, cx], [cy, cy - sy * L], color=color, linewidth=0.9, zorder=zorder)
+        elif kind == 'radio':
+            ax.plot([pos[0] - hd[0] * b * 3, pos[0] + hd[0] * b * 3], [pos[1] - hd[1] * b * 3, pos[1] + hd[1] * b * 3],
+                    color=color, linewidth=0.8, linestyle=(0, (3, 3)), zorder=zorder)
         elif kind == 'link':
             ax.add_patch(FancyArrowPatch(tuple(pos - hd * b * 3), tuple(pos + hd * b * 3), arrowstyle='-|>',
                                          mutation_scale=9, color=color, linewidth=0.9, zorder=zorder))
@@ -559,6 +661,11 @@ class TacticalRenderer:
         ]
         if self.redirects_total:
             lines.append((f"REDIRECTS {self.redirects_total}", vcfg.HUD_DIM))
+        bus = getattr(env, 'bus', None)
+        if self.comms_overlay and bus is not None:
+            st = bus.stats_for(CommsOverlay.TOPIC)
+            lines.append((f"RADIO sent {st['sent']} read {st['delivered']}", vcfg.HUD_DIM))
+            lines.append((f"      expired {st['expired']} lost {st['lost']}", vcfg.HUD_DIM))
         lines.append(("", vcfg.HUD_TEXT))
         full, empty = '▉', '░'
         for p in env.pursuers:
@@ -655,6 +762,8 @@ class TacticalRenderer:
             ('decoy', vcfg.EVADER_DECOY, 'evader decoy'), ('captured', vcfg.EVADER_CAPTURED, 'captured'),
             ('link', vcfg.PURSUER_CHASE, 'claimed target'), ('trackbox', vcfg.RETICLE, 'claimed evader'),
         ]
+        if self.comms_overlay:
+            items.append(('radio', vcfg.PURSUER_GUARD, 'radio message'))
         cols = 2
         rows = math.ceil(len(items) / cols)
         top, dy = H - 1.7, (H - 2.2) / rows

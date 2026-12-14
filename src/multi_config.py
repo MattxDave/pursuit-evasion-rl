@@ -319,3 +319,26 @@ def get_quick_pursuer_training_config() -> MultiAgentConfig:
     return cfg
 
 
+
+
+def add_comms_args(parser) -> None:
+    """Command-line switches for the simulated radio (shared by the simulators and train_multi.py)."""
+    g = parser.add_argument_group("radio (src/comms.py)")
+    g.add_argument("--comms", action="store_true",
+                   help="Pursuers read radio reports (34-number pursuer observation)")
+    g.add_argument("--sensing", choices=["full", "radar"], default=None,
+                   help="full: pursuers see every evader; radar: own radar plus radio only")
+    g.add_argument("--comms-delay", type=float, default=None, help="Radio delay in seconds (default 0.2)")
+    g.add_argument("--comms-loss", type=float, default=None, help="Chance each report is lost (default 0)")
+
+
+def apply_comms_args(config: "MultiAgentConfig", args) -> "MultiAgentConfig":
+    if getattr(args, "comms", False):
+        config.comms.enabled = True
+    if getattr(args, "sensing", None) is not None:
+        config.comms.sensing = args.sensing
+    if getattr(args, "comms_delay", None) is not None:
+        config.comms.threat_delay = args.comms_delay
+    if getattr(args, "comms_loss", None) is not None:
+        config.comms.drop_prob = args.comms_loss
+    return config

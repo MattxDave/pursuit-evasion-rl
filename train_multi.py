@@ -27,6 +27,8 @@ from stable_baselines3.common.callbacks import (
 from stable_baselines3.common.monitor import Monitor
 
 from src.multi_config import (
+    add_comms_args,
+    apply_comms_args,
     MultiAgentConfig,
     get_default_multi_config,
     get_quick_pursuer_training_config,
@@ -457,6 +459,7 @@ def main():
     # Evader overrides
     parser.add_argument("--evader-speed", type=float, default=None, help="Evader max speed")
     parser.add_argument("--detection-range", type=float, default=None, help="Evader detection range")
+    add_comms_args(parser)
     
     args = parser.parse_args()
     
@@ -483,6 +486,7 @@ def main():
         config.evader.max_speed = args.evader_speed
     if args.detection_range is not None:
         config.evader.detection_range = args.detection_range
+    apply_comms_args(config, args)
     if args.shared_policy:
         config.training.shared_policy = True
     if args.team_reward_weight is not None:

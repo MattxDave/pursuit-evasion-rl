@@ -35,6 +35,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.multi_config import (
+    add_comms_args,
+    apply_comms_args,
     MultiAgentConfig,
     get_default_multi_config,
     get_quick_pursuer_training_config,
@@ -68,7 +70,8 @@ class LiveSimulation:
     """Window + loop around TacticalRenderer."""
 
     def __init__(self, config: MultiAgentConfig, pursuer_model=None, evader_model=None,
-                 speed: float = 1.0, fullscreen: bool = False, seed: Optional[int] = None):
+                 speed: float = 1.0, fullscreen: bool = False, seed: Optional[int] = None,
+                 comms_overlay: bool = False):
         self.config = config
         self.pursuer_model = pursuer_model
         self.evader_model = evader_model
@@ -77,7 +80,7 @@ class LiveSimulation:
 
         self.env = MultiAgentPursuitEnv(config)
         self.obs, _ = self.env.reset(seed=seed)
-        self.renderer = TacticalRenderer(self.env)
+        self.renderer = TacticalRenderer(self.env, comms_overlay=comms_overlay)
 
         self.done = False
         self.terminated = False
@@ -103,6 +106,14 @@ class LiveSimulation:
                 self.fig.canvas.manager.full_screen_toggle()
             except Exception:
                 pass
+        # C toggles the radio overlay (matplotlib binds it to "back" by default)
+        plt.rcParams['keymap.back'] = [k for k in plt.rcParams['keymap.back'] if k != 'c']
+        self.fig.canvas.mpl_connect('key_press_event', self._on_key)
+
+    def _on_key(self, event):
+        if event.key in ('c', 'C'):
+            self.renderer.set_comms_overlay(not self.renderer.comms_overlay)
+            print(f"Radio overlay {'on' if self.renderer.comms_overlay else 'off'}")
 
     # ------------------------------------------------------------------ loop
     def step(self):
@@ -183,7 +194,7 @@ def build_config(args) -> MultiAgentConfig:
         config.evader.num_evaders = args.num_evaders
     if args.arena_radius is not None:
         config.arena.radius = args.arena_radius
-    return config
+    return apply_comms_args(config, args)
 
 
 def main():
@@ -200,6 +211,8 @@ def main():
     parser.add_argument('--num-stations', type=int, default=None)
     parser.add_argument('--num-evaders', type=int, default=None)
     parser.add_argument('--arena-radius', type=float, default=None)
+    parser.add_argument('--comms-overlay', action='store_true', help="Draw pursuer radio traffic (C toggles)")
+    add_comms_args(parser)
     args = parser.parse_args()
 
     config = build_config(args)
@@ -208,6 +221,7 @@ def main():
         pursuer_model=load_model(args.pursuer_model, "pursuer"),
         evader_model=load_model(args.evader_model, "evader"),
         speed=args.speed, fullscreen=args.fullscreen, seed=args.seed,
+        comms_overlay=args.comms_overlay,
     )
     try:
         sim.run(max_steps=args.max_steps, snapshot=args.snapshot)
