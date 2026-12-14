@@ -1059,6 +1059,108 @@ def test_edge_cases():
     return v
 
 
+def test_comms_broker():
+    """SimPubSub: K. Mbale's demo scenarios on the game clock, plus delay, range, loss, copies."""
+    print("\n[Testing Comms Broker...]")
+    v = LogicValidator()
+    from src.comms import SimPubSub
+
+    # Demo 1 (client.py simple): fast reader every 0.05 s, slow reader every 0.4 s,
+    # events 1 and 2 with ttl 0.25, event 3 at t=0.3 with ttl 2.0.
+    bus = SimPubSub()
+    fast, slow = bus.subscribe("EventBus", "fast"), bus.subscribe("EventBus", "slow")
+    bus.publish("EventBus", "Event 1", now=0.0, ttl=0.25)
+    bus.publish("EventBus", "Event 2", now=0.0, ttl=0.25)
+    got_fast = [m.payload for m in fast.drain(0.05)]
+    bus.publish("EventBus", "Event 3", now=0.30, ttl=2.0)
+    got_fast += [m.payload for m in fast.drain(0.35)]
+    got_slow = [m.payload for m in slow.drain(0.40)]
+    v.assert_true(got_fast == ["Event 1", "Event 2", "Event 3"], "Fast reader gets events 1, 2 and 3", str(got_fast))
+    v.assert_true(got_slow == ["Event 3"], "Slow reader only gets event 3 (1 and 2 expired)", str(got_slow))
+    v.assert_true(bus.stats["expired"] == 2, "Two expiries counted", str(bus.stats))
+
+    # Retained: late subscribers get the newest retained message until it expires
+    bus = SimPubSub()
+    bus.publish("stations/0/status", {"progress": 0.1}, now=0.0, ttl=0.5, retain=True)
+    bus.publish("stations/0/status", {"progress": 0.3}, now=0.1, ttl=0.5, retain=True)
+    late = bus.subscribe("stations/0/status", "late", now=0.3)
+    msgs = late.drain(0.3)
+    v.assert_true(len(msgs) == 1 and msgs[0].payload["progress"] == 0.3,
+                  "Late subscriber gets the newest retained message")
+    too_late = bus.subscribe("stations/0/status", "too_late", now=0.7)
+    v.assert_true(too_late.drain(0.7) == [] and bus.retained("stations/0/status", 0.7) is None,
+                  "Retained message expires (0.1 + 0.5 s)")
+
+    # Delay + ttl on the game clock, with float steps of 0.1 (threat report timeline)
+    bus = SimPubSub()
+    rx = bus.subscribe("pursuers/threats", 1)
+    t = 0.0
+    for _ in range(10):
+        t += 0.1                      # 0.9999999999999999, not 1.0
+    bus.publish("pursuers/threats", {"evader_id": 2}, now=t, sender=0, delay=0.2, ttl=1.0)
+    t += 0.1
+    v.assert_true(rx.drain(t) == [] and len(rx) == 1, "Report unreadable at 1.1 s (still in flight)")
+    t += 0.1
+    v.assert_true(len(rx.drain(t)) == 1, "Report readable at 1.2 s on the accumulated float clock")
+    probe = SimPubSub(); rp = probe.subscribe("x", 1)
+    probe.publish("x", 1, now=1.0, delay=0.2, ttl=1.0)
+    v.assert_true(len(rp.drain(1.2000000000000002)) == 1, "Report readable at 1.2 s")
+    probe.publish("x", 2, now=1.0, delay=0.2, ttl=1.0)
+    v.assert_true(len(rp.drain(2.1)) == 1, "Report still readable at 2.1 s")
+    probe.publish("x", 3, now=1.0, delay=0.2, ttl=1.0)
+    v.assert_true(rp.drain(2.2) == [] and len(rp) == 0, "Report gone at 2.2 s")
+    msg = probe.subscribe("y", 1)
+    probe.publish("y", 4, now=1.0, delay=0.2, ttl=1.0)
+    m = msg.peek()[0]
+    v.assert_true(np.isclose(m.age_fraction(1.2), 0.0) and np.isclose(m.age_fraction(1.7), 0.5),
+                  "Age goes from 0 at delivery to 0.5 halfway to expiry")
+
+    # Sender does not hear itself; range is checked against the reader's position
+    bus = SimPubSub()
+    a, b, c = (bus.subscribe("t", i) for i in range(3))
+    n = bus.publish("t", "hi", now=0.0, sender=0, sender_pos=[0, 0], comm_range=10.0)
+    v.assert_true(n == 2 and len(a) == 0, "Sender's own inbox is skipped")
+    v.assert_true(len(b.drain(0.0, receiver_pos=np.array([5.0, 0.0]))) == 1, "Receiver in range gets it")
+    v.assert_true(c.drain(0.0, receiver_pos=np.array([15.0, 0.0])) == [] and bus.stats["out_of_range"] == 1,
+                  "Receiver out of range gets nothing")
+
+    # Loss is repeatable with a seeded rng
+    def lost_pattern(seed):
+        bus = SimPubSub()
+        ibs = [bus.subscribe("t", i) for i in range(5)]
+        rng = np.random.default_rng(seed)
+        for k in range(20):
+            bus.publish("t", k, now=0.0, drop_prob=0.3, rng=rng)
+        return [len(ib) for ib in ibs], bus.stats["lost"]
+    v.assert_true(lost_pattern(7) == lost_pattern(7), "Same seed loses the same messages")
+    lost = lost_pattern(7)[1]
+    v.assert_true(10 <= lost <= 50, "Loss rate is near 30%", f"lost {lost} of 100")
+    try:
+        SimPubSub().publish("t", 1, now=0.0, drop_prob=0.5)
+        v.assert_true(False, "Loss without an rng is refused")
+    except ValueError:
+        v.assert_true(True, "Loss without an rng is refused")
+
+    # Payloads are copied: a reader changing its copy changes nobody else's
+    bus = SimPubSub()
+    r1, r2 = bus.subscribe("t", 1), bus.subscribe("t", 2)
+    payload = {"pos": np.array([1.0, 2.0])}
+    bus.publish("t", payload, now=0.0)
+    payload["pos"][0] = 99.0
+    m1 = r1.drain(0.0)[0]
+    m1.payload["pos"][1] = -5.0
+    m2 = r2.drain(0.0)[0]
+    v.assert_true(np.allclose(m2.payload["pos"], [1.0, 2.0]), "Payloads are copied per receiver")
+
+    # Events and reset
+    ev = [e.kind for e in bus.pop_events()]
+    v.assert_true(ev == ["sent", "delivered", "delivered"] and bus.pop_events() == [],
+                  "Events are recorded once and popped", str(ev))
+    bus.reset()
+    v.assert_true(bus.subscribers("t") == [] and bus.stats["sent"] == 0, "Reset clears everything")
+    return v
+
+
 def test_shared_policy():
     """Parameter sharing: one network per agent instead of one per team (src/shared_policy.py)."""
     print("\n[Testing Shared Policy...]")
@@ -1193,6 +1295,7 @@ def run_all_tests():
     all_validators.append(test_visuals_smoke())
     all_validators.append(test_edge_cases())
     all_validators.append(test_shared_policy())
+    all_validators.append(test_comms_broker())
     
     # Combine results
     combined = LogicValidator()
