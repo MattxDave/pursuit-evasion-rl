@@ -179,36 +179,36 @@ class TrainingConfig:
     total_timesteps: int = 5_000_000        # More training needed
     n_envs: int = 8
     
-    # PPO
-    n_steps: int = 2048
-    batch_size: int = 512                   # Larger batch for multi-agent
-    n_epochs: int = 10
+    # MAPPO (src/mappo.py): every agent of a team runs one shared LSTM policy on its own
+    # observation; during training a centralized critic sees the whole game.
+    n_steps: int = 400                      # game steps per game per update
+    num_minibatches: int = 4
+    n_epochs: int = 5
+    chunk_len: int = 16                     # the LSTM is trained on chunks of this many steps
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip_range: float = 0.2
-    ent_coef: float = 0.02                  # More exploration
-    learning_rate: float = 3e-4
+    ent_coef: float = 0.01
+    vf_coef: float = 1.0
+    max_grad_norm: float = 10.0
+    learning_rate: float = 5e-4
     
     # Network
-    policy_layers: Tuple[int, ...] = (256, 256, 128)
-    value_layers: Tuple[int, ...] = (256, 256, 128)
+    policy_layers: Tuple[int, ...] = (128, 128)   # actor MLP, before the LSTM
+    value_layers: Tuple[int, ...] = (256, 256)    # centralized critic
+    lstm_hidden: int = 64                   # actor memory size
+    use_lstm: bool = True                   # False = memoryless actor (MLP only)
     
-    # Checkpointing
-    eval_freq: int = 20_000
-    eval_episodes: int = 20
-    save_freq: int = 100_000
+    # Checkpointing (counted in game steps over all games)
+    eval_freq: int = 50_000
+    eval_episodes: int = 10
+    save_freq: int = 200_000
     
-    # Training mode
-    train_pursuers: bool = True
-    train_evaders: bool = True
-    alternating_training: bool = True       # Alternate training pursuer/evader
-    alternating_steps: int = 100_000        # Steps before switching
+    # Self-play (train_multi.py --mode alternating)
+    alternating_steps: int = 100_000        # game steps before switching team
 
-    # Parameter sharing (src/shared_policy.py): one network that each agent runs on its own
-    # observation, instead of one network that sees and steers the whole team at once.
-    shared_policy: bool = False
     # Per-agent reward = (1 - w) * own + w * team mean. 0 = individual, 1 = pure team reward.
-    shared_team_reward_weight: float = 0.5
+    team_reward_weight: float = 0.5
 
 
 @dataclass
@@ -270,7 +270,8 @@ class MultiAgentConfig:
             comms=CommsConfig(**data.get("comms", {})),
             pursuer_rewards=PursuerRewardConfig(**data.get("pursuer_rewards", {})),
             evader_rewards=EvaderRewardConfig(**data.get("evader_rewards", {})),
-            training=TrainingConfig(**data.get("training", {})),
+            training=TrainingConfig(**{k: v for k, v in data.get("training", {}).items()
+                                       if k in TrainingConfig.__dataclass_fields__}),
             experiment_name=data.get("experiment_name", "multi_agent_pursuit"),
             log_dir=data.get("log_dir", "logs"),
             model_dir=data.get("model_dir", "models"),
@@ -286,8 +287,7 @@ def get_quick_pursuer_training_config() -> MultiAgentConfig:
     """
     Shortest reasonable pursuer training run for the RL decision mode.
 
-    Sized for ~1.5M steps at ~2k steps/s with 8 subprocess envs: small network,
-    short rollouts, frequent eval. Environment settings are left at defaults.
+    ~1.5M game steps with 8 parallel games, MAPPO settings from TrainingConfig.
     """
     cfg = MultiAgentConfig()
     cfg.pursuer.decision_mode = "rl"
@@ -307,15 +307,9 @@ def get_quick_pursuer_training_config() -> MultiAgentConfig:
     t = cfg.training
     t.total_timesteps = 1_500_000
     t.n_envs = 8
-    t.n_steps = 512
-    t.batch_size = 512
-    t.n_epochs = 6
-    t.ent_coef = 0.01
-    t.policy_layers = (128, 128)
-    t.value_layers = (128, 128)
-    t.eval_freq = 50_000
+    t.eval_freq = 100_000
     t.eval_episodes = 10
-    t.save_freq = 100_000
+    t.save_freq = 250_000
     return cfg
 
 

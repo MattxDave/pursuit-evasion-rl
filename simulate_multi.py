@@ -8,7 +8,7 @@ Visuals only: nothing here changes agent behaviour.
 
 Usage:
     python simulate_multi.py                                    # one heuristic episode, rendered
-    python simulate_multi.py --preset quick --pursuer-model models/<run>/best/best_model.zip
+    python simulate_multi.py --preset quick --pursuer-model models/<run>/best/pursuer_model.pt
     python simulate_multi.py --episodes 10 --no-render          # batch stats only
     python simulate_multi.py --save-video demo.gif              # record (GIF needs nothing extra)
     python simulate_multi.py --save-video demo.mp4              # MP4 if ffmpeg is on PATH, else falls back to GIF
@@ -38,7 +38,6 @@ from src.multi_config import (
     get_quick_pursuer_training_config,
 )
 from src.multi_environment import MultiAgentPursuitEnv
-from src.shared_policy import predict_team_actions
 from src.tactical_viz import TacticalRenderer, VisualConfig
 
 
@@ -48,8 +47,8 @@ def _load_model(path: Optional[str], label: str):
     if not Path(path).exists():
         print(f"WARNING: {label} model not found at {path}; using heuristic {label}s")
         return None
-    from stable_baselines3 import PPO
-    model = PPO.load(path, device="cpu")
+    from src.mappo import load_team_controller
+    model = load_team_controller(path)
     print(f"Loaded {label} model: {path}")
     return model
 
@@ -137,6 +136,9 @@ class EliteMultiAgentSimulator:
         max_steps: Optional[int] = None,
     ) -> Dict[str, Any]:
         obs, _ = self.env.reset(seed=seed)
+        for model in (self.pursuer_model, self.evader_model):
+            if model is not None:
+                model.reset()  # clear each agent's LSTM memory
         if self.renderer is None:
             self.renderer = TacticalRenderer(self.env, comms_overlay=self.comms_overlay)
         else:
@@ -152,11 +154,11 @@ class EliteMultiAgentSimulator:
 
         while not done and (max_steps is None or stats['steps'] < max_steps):
             pursuer_actions = evader_actions = None
-            # Works with team-level and shared-policy (one network per agent) models alike
+            # MAPPO models: each agent runs the shared network on its own observation
             if self.pursuer_model is not None:
-                pursuer_actions = predict_team_actions(self.pursuer_model, obs['pursuers'], 2)
+                pursuer_actions = self.pursuer_model.act(obs['pursuers'])
             if self.evader_model is not None:
-                evader_actions = predict_team_actions(self.evader_model, obs['evaders'], 3)
+                evader_actions = self.evader_model.act(obs['evaders'])
 
             obs, rewards, terminated, truncated, info = self.env.step(
                 {'pursuers': pursuer_actions, 'evaders': evader_actions})
@@ -269,8 +271,8 @@ def main():
     parser = argparse.ArgumentParser(description="Multi-agent pursuit simulation, batch evaluation and recording")
     parser.add_argument("--preset", choices=["default", "quick"], default="default",
                         help="Scenario config; 'quick' matches the RL training preset")
-    parser.add_argument("--pursuer-model", type=str, default=None, help="PPO .zip for pursuers (else heuristic)")
-    parser.add_argument("--evader-model", type=str, default=None, help="PPO .zip for evaders (else heuristic)")
+    parser.add_argument("--pursuer-model", type=str, default=None, help="MAPPO .pt model for pursuers (else heuristic)")
+    parser.add_argument("--evader-model", type=str, default=None, help="MAPPO .pt model for evaders (else heuristic)")
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--no-render", action="store_true", help="Disable rendering (batch evaluation)")
     parser.add_argument("--save-video", type=str, default=None, help="Record the episode to .gif or .mp4")

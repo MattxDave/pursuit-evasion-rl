@@ -15,7 +15,7 @@ What you see
 
 Usage:
     python live_simulation.py                                   # heuristic pursuers & evaders
-    python live_simulation.py --preset quick --pursuer-model models/<run>/best/best_model.zip
+    python live_simulation.py --preset quick --pursuer-model models/<run>/best/pursuer_model.pt
     python live_simulation.py --speed 2 --fullscreen
     MPLBACKEND=Agg python live_simulation.py --max-steps 100 --snapshot frame.png   # headless
 """
@@ -42,7 +42,6 @@ from src.multi_config import (
     get_quick_pursuer_training_config,
 )
 from src.multi_environment import MultiAgentPursuitEnv
-from src.shared_policy import predict_team_actions
 from src.tactical_viz import TacticalRenderer, VisualConfig
 
 
@@ -52,8 +51,8 @@ def load_model(path: Optional[str], label: str):
     if not Path(path).exists():
         print(f"WARNING: {label} model not found at {path}; using heuristic {label}s")
         return None
-    from stable_baselines3 import PPO
-    model = PPO.load(path, device="cpu")
+    from src.mappo import load_team_controller
+    model = load_team_controller(path)
     print(f"Loaded {label} model: {path}")
     return model
 
@@ -80,6 +79,9 @@ class LiveSimulation:
 
         self.env = MultiAgentPursuitEnv(config)
         self.obs, _ = self.env.reset(seed=seed)
+        for model in (pursuer_model, evader_model):
+            if model is not None:
+                model.reset()  # clear each agent's LSTM memory
         self.renderer = TacticalRenderer(self.env, comms_overlay=comms_overlay)
 
         self.done = False
@@ -118,11 +120,11 @@ class LiveSimulation:
     # ------------------------------------------------------------------ loop
     def step(self):
         pursuer_actions = evader_actions = None
-        # Works with team-level and shared-policy (one network per agent) models alike
+        # MAPPO models: each agent runs the shared network on its own observation
         if self.pursuer_model is not None:
-            pursuer_actions = predict_team_actions(self.pursuer_model, self.obs['pursuers'], 2)
+            pursuer_actions = self.pursuer_model.act(self.obs['pursuers'])
         if self.evader_model is not None:
-            evader_actions = predict_team_actions(self.evader_model, self.obs['evaders'], 3)
+            evader_actions = self.evader_model.act(self.obs['evaders'])
 
         self.obs, rewards, terminated, truncated, info = self.env.step(
             {'pursuers': pursuer_actions, 'evaders': evader_actions})
@@ -201,8 +203,8 @@ def main():
     parser = argparse.ArgumentParser(description="Live multi-agent pursuit-evasion demo")
     parser.add_argument('--preset', choices=['default', 'quick'], default='default',
                         help="Scenario config; 'quick' matches the RL training preset")
-    parser.add_argument('--pursuer-model', type=str, default=None, help="PPO .zip for pursuers (else heuristic)")
-    parser.add_argument('--evader-model', type=str, default=None, help="PPO .zip for evaders (else heuristic)")
+    parser.add_argument('--pursuer-model', type=str, default=None, help="MAPPO .pt model for pursuers (else heuristic)")
+    parser.add_argument('--evader-model', type=str, default=None, help="MAPPO .pt model for evaders (else heuristic)")
     parser.add_argument('--speed', type=float, default=1.0, help="Playback speed multiplier")
     parser.add_argument('--fullscreen', action='store_true')
     parser.add_argument('--seed', type=int, default=None)

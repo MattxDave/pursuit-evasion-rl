@@ -1,12 +1,16 @@
 """
-Multi-Agent Training Script
-===========================
-Train pursuers and evaders in the multi-agent pursuit-evasion environment.
+Multi-Agent Training Script (MAPPO with memory)
+===============================================
+Train pursuers and evaders in the multi-agent pursuit-evasion environment with MAPPO
+(src/mappo.py): one LSTM policy that every agent of a team runs on its own observation,
+trained with a centralized critic that sees the whole game.
 
 Supports:
 - Training pursuers only (evaders use heuristics)
 - Training evaders only (pursuers use heuristics)
-- Alternating training (self-play)
+- Alternating training (each team trains against the other's heuristic in turn)
+
+Models are saved as .pt files: models/<run>/best/<team>_model.pt and final/<team>_model.pt.
 """
 
 import argparse
@@ -14,18 +18,8 @@ from datetime import datetime
 from pathlib import Path
 
 from rich.console import Console
-from rich.progress import Progress, SpinnerColumn, TextColumn
 
-from stable_baselines3 import PPO
-from stable_baselines3.common.vec_env import DummyVecEnv, SubprocVecEnv
-from stable_baselines3.common.callbacks import (
-    BaseCallback,
-    EvalCallback,
-    CheckpointCallback,
-    CallbackList,
-)
-from stable_baselines3.common.monitor import Monitor
-
+from src.mappo import MAPPOTrainer, MappoSettings, evaluate
 from src.multi_config import (
     add_comms_args,
     apply_comms_args,
@@ -33,393 +27,158 @@ from src.multi_config import (
     get_default_multi_config,
     get_quick_pursuer_training_config,
 )
-from src.multi_environment import (
-    PursuerTrainingEnv,
-    EvaderTrainingEnv,
-)
-from src.shared_policy import make_shared_vec_env
+from src.team_env import make_games
 
 console = Console()
 
-
-class ThroughputCallback(BaseCallback):
-    """Print environment steps/s after each rollout so runs can be compared to the benchmark."""
-    
-    def __init__(self, verbose: int = 0):
-        super().__init__(verbose)
-        self._t0 = None
-        self._steps0 = 0
-    
-    def _on_training_start(self) -> None:
-        import time
-        self._t0 = time.perf_counter()
-        self._steps0 = self.num_timesteps
-    
-    def _on_step(self) -> bool:
-        return True
-    
-    def _on_rollout_end(self) -> None:
-        import time
-        elapsed = time.perf_counter() - self._t0
-        done = self.num_timesteps - self._steps0
-        if elapsed > 0:
-            fps = done / elapsed
-            self.logger.record("time/env_steps_per_s", fps)
-            console.print(f"[dim]{self.num_timesteps:,} steps | {fps:,.0f} steps/s | {elapsed/60:.1f} min elapsed[/dim]")
+EVAL_SEEDS_START = 10_000  # evaluation games use their own seeds, apart from training games
 
 
-def make_pursuer_env(config: MultiAgentConfig, seed: int = 0):
-    """Create pursuer training environment."""
-    def _init():
-        env = PursuerTrainingEnv(config=config)
-        env = Monitor(env)
-        return env
-    return _init
+class Run:
+    """One team's trainer, its games, and the eval / checkpoint bookkeeping."""
+
+    def __init__(self, config: MultiAgentConfig, args: argparse.Namespace, team: str,
+                 log_dir: Path, model_dir: Path, verbose: bool = True):
+        self.config, self.team = config, team
+        self.model_dir = model_dir
+        self.games = make_games(config, team=team, n_games=args.n_envs, seed=args.seed)
+        settings = MappoSettings.from_training_config(config.training)
+        self.trainer = MAPPOTrainer(
+            team, self.games.spec, settings, seed=args.seed, device=args.device,
+            tensorboard_dir=str(log_dir / f"tensorboard_{team}"),
+            log=(lambda m: console.print(f"[dim]{m}[/dim]")) if verbose else (lambda m: None))
+        t = config.training
+        self.eval_seeds = range(EVAL_SEEDS_START, EVAL_SEEDS_START + t.eval_episodes)
+        self.next_eval = t.eval_freq
+        self.next_save = t.save_freq
+        self.best = None
+        spec = self.games.spec
+        console.print(f"MAPPO {team}: {args.n_envs} games x {spec['n_agents']} agents | "
+                      f"actor obs {spec['obs_dim']} -> LSTM {settings.lstm_hidden if settings.use_lstm else 'off'} | "
+                      f"critic state {spec['state_dim']} | team reward weight {t.team_reward_weight}")
+
+    def name(self) -> str:
+        return f"{self.team[:-1]}_model"
+
+    def on_update(self, trainer: MAPPOTrainer):
+        t = self.config.training
+        if trainer.game_steps >= self.next_save:
+            self.next_save += t.save_freq
+            trainer.policy.save(self.model_dir / "checkpoints" / f"{self.name()}_{trainer.game_steps}.pt")
+        if trainer.game_steps >= self.next_eval:
+            self.next_eval += t.eval_freq
+            r = evaluate(trainer.policy, self.config, self.team, self.eval_seeds)
+            better = self.best is None or r["team_reward"] > self.best
+            console.print(f"[cyan]eval at {trainer.game_steps:,}: team reward {r['team_reward']:.1f} | "
+                          f"captured {100 * r['capture_rate']:.0f}% | station lost "
+                          f"{100 * r['station_lost']:.0f}% | len {r['length']:.0f}"
+                          f"{' | new best' if better else ''}[/cyan]")
+            if trainer.writer:
+                for k, v in r.items():
+                    trainer.writer.add_scalar(f"eval/{k}", v, trainer.game_steps)
+            if better:
+                self.best = r["team_reward"]
+                trainer.policy.save(self.model_dir / "best" / self.name(),
+                                    extra={"game_steps": trainer.game_steps, "eval": r})
+
+    def learn(self, game_steps: int):
+        self.trainer.learn(self.games, game_steps, on_update=self.on_update)
+
+    def finish(self):
+        path = self.trainer.policy.save(self.model_dir / "final" / self.name(),
+                                        extra={"game_steps": self.trainer.game_steps})
+        if self.best is None:  # never evaluated: the final model is the best we have
+            self.trainer.policy.save(self.model_dir / "best" / self.name())
+        self.games.close()
+        if self.trainer.writer:
+            self.trainer.writer.close()
+        return path
 
 
-def make_evader_env(config: MultiAgentConfig, seed: int = 0):
-    """Create evader training environment."""
-    def _init():
-        env = EvaderTrainingEnv(config=config)
-        env = Monitor(env)
-        return env
-    return _init
+def _dirs(config: MultiAgentConfig, run_name: str):
+    log_dir = Path(config.log_dir) / run_name
+    model_dir = Path(config.model_dir) / run_name
+    log_dir.mkdir(parents=True, exist_ok=True)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir, model_dir
 
 
-def build_envs(config: MultiAgentConfig, args: argparse.Namespace, team: str):
-    """
-    Training and evaluation environments for one team, plus agents per game.
+def _banner(title: str, config: MultiAgentConfig, args, log_dir: Path, model_dir: Path):
+    console.print(f"\n[bold cyan]{'='*60}[/bold cyan]")
+    console.print(f"[bold]{title}[/bold]")
+    console.print(f"[bold cyan]{'='*60}[/bold cyan]")
+    console.print(f"Game steps: {args.timesteps:,} (over all {args.n_envs} games)")
+    console.print(f"Decision mode: {config.pursuer.decision_mode}")
+    console.print(f"Sensing: {config.comms.sensing} | radio: {'on' if config.comms.enabled else 'off'}")
+    console.print(f"Stations: {config.station.num_stations} | pursuers: "
+                  f"{config.station.num_stations * config.station.pursuers_per_station} | "
+                  f"evaders: {config.evader.num_evaders}")
+    console.print(f"Logs: {log_dir}\nModels: {model_dir}")
+    console.print(f"[bold cyan]{'='*60}[/bold cyan]\n")
 
-    Team policy (default): one environment per game; the network sees the whole team.
-    Shared policy (--shared-policy): one environment per agent per game
-    (src/shared_policy.py); the network sees one agent at a time.
-    Returns (env, eval_env, agents_per_env): SB3 counts one timestep per environment,
-    so a shared-policy run advances agents_per_env timesteps per game step.
-    """
-    if config.training.shared_policy:
-        env = make_shared_vec_env(config, team=team, n_games=args.n_envs,
-                                  use_subprocess=args.n_envs > 1)
-        eval_env = make_shared_vec_env(config, team=team, n_games=1, use_subprocess=False)
-        agents_per_game = env.num_envs // args.n_envs
-        console.print(f"Shared policy: {args.n_envs} games x {agents_per_game} {team} "
-                      f"= {env.num_envs} agent environments "
-                      f"(team reward weight {config.training.shared_team_reward_weight})")
-        return env, eval_env, agents_per_game
 
-    make_env = make_pursuer_env if team == "pursuers" else make_evader_env
-    if args.n_envs > 1:
-        env = SubprocVecEnv([make_env(config, i) for i in range(args.n_envs)])
-        console.print(f"Using SubprocVecEnv with {args.n_envs} processes")
-    else:
-        env = DummyVecEnv([make_env(config)])
-    eval_env = DummyVecEnv([make_env(config)])
-    return env, eval_env, 1
+def train_team(config: MultiAgentConfig, args: argparse.Namespace, team: str):
+    """Train one team with MAPPO; the other team plays its heuristic."""
+    run_name = f"{args.name}_{team}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    log_dir, model_dir = _dirs(config, run_name)
+    _banner(f"Training: {run_name} ({team.upper()}, MAPPO)", config, args, log_dir, model_dir)
+    config.save(str(model_dir / "config.json"))
+    run = Run(config, args, team, log_dir, model_dir)
+    run.learn(args.timesteps)
+    path = run.finish()
+    console.print(f"\n[bold green]Training complete! Final model: {path}[/bold green]")
+    console.print(f"Best model: {model_dir / 'best' / (run.name() + '.pt')}")
+    return run.trainer.policy
 
 
 def train_pursuers(config: MultiAgentConfig, args: argparse.Namespace):
-    """Train pursuer policy."""
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = f"{args.name}_pursuers{'_shared' if config.training.shared_policy else ''}_{timestamp}"
-    
-    log_dir = Path(config.log_dir) / run_name
-    model_dir = Path(config.model_dir) / run_name
-    log_dir.mkdir(parents=True, exist_ok=True)
-    model_dir.mkdir(parents=True, exist_ok=True)
-    
-    console.print(f"\n[bold cyan]{'='*60}[/bold cyan]")
-    console.print(f"[bold]Training: {run_name} (PURSUERS)[/bold]")
-    console.print(f"[bold cyan]{'='*60}[/bold cyan]")
-    console.print(f"Timesteps: {args.timesteps:,}")
-    console.print(f"Environments: {args.n_envs}")
-    console.print(f"Decision mode: {config.pursuer.decision_mode}")
-    console.print(f"Device: {args.device}")
-    console.print(f"Stations: {config.station.num_stations}")
-    console.print(f"Pursuers: {config.station.num_stations * config.station.pursuers_per_station}")
-    console.print(f"Evaders: {config.evader.num_evaders}")
-    console.print(f"Log directory: {log_dir}")
-    console.print(f"Model directory: {model_dir}")
-    console.print(f"[bold cyan]{'='*60}[/bold cyan]\n")
-    
-    # Create training and evaluation environments
-    env, eval_env, agents_per_env = build_envs(config, args, "pursuers")
-    
-    # Create model
-    policy_kwargs = dict(
-        net_arch=dict(
-            pi=list(config.training.policy_layers),
-            vf=list(config.training.value_layers),
-        )
-    )
-    
-    model = PPO(
-        "MlpPolicy",
-        env,
-        verbose=1,
-        learning_rate=config.training.learning_rate,
-        n_steps=config.training.n_steps,
-        batch_size=config.training.batch_size,
-        n_epochs=config.training.n_epochs,
-        gamma=config.training.gamma,
-        gae_lambda=config.training.gae_lambda,
-        clip_range=config.training.clip_range,
-        ent_coef=config.training.ent_coef,
-        policy_kwargs=policy_kwargs,
-        tensorboard_log=str(log_dir / "tensorboard"),
-        device=args.device,
-        seed=args.seed,  # also seeds every training game (game i gets seed + i)
-    )
-    
-    # Callbacks
-    eval_callback = EvalCallback(
-        eval_env,
-        best_model_save_path=str(model_dir / "best"),
-        log_path=str(log_dir / "eval"),
-        eval_freq=max(1, config.training.eval_freq // args.n_envs),  # SB3 counts vec-env calls
-        n_eval_episodes=config.training.eval_episodes * agents_per_env,  # every agent ends its own episode
-        deterministic=True,
-    )
-    
-    checkpoint_callback = CheckpointCallback(
-        save_freq=max(1, config.training.save_freq // args.n_envs),  # SB3 counts vec-env calls
-        save_path=str(model_dir / "checkpoints"),
-        name_prefix="pursuer_model",
-    )
-    
-    callbacks = CallbackList([eval_callback, checkpoint_callback, ThroughputCallback()])
-    
-    # Train
-    console.print("\n[bold green]Starting pursuer training...[/bold green]")
-    model.learn(
-        total_timesteps=args.timesteps * agents_per_env,  # --timesteps counts game steps
-        callback=callbacks,
-        progress_bar=True,
-    )
-    
-    # Save final model
-    final_path = model_dir / "final" / "pursuer_model"
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    model.save(str(final_path))
-    console.print(f"\n[bold green]Training complete! Model saved to {final_path}[/bold green]")
-    
-    # Save config
-    config.save(str(model_dir / "config.json"))
-    
-    env.close()
-    eval_env.close()
-    
-    return model
+    return train_team(config, args, "pursuers")
 
 
 def train_evaders(config: MultiAgentConfig, args: argparse.Namespace):
-    """Train evader policy."""
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = f"{args.name}_evaders{'_shared' if config.training.shared_policy else ''}_{timestamp}"
-    
-    log_dir = Path(config.log_dir) / run_name
-    model_dir = Path(config.model_dir) / run_name
-    log_dir.mkdir(parents=True, exist_ok=True)
-    model_dir.mkdir(parents=True, exist_ok=True)
-    
-    console.print(f"\n[bold cyan]{'='*60}[/bold cyan]")
-    console.print(f"[bold]Training: {run_name} (EVADERS)[/bold]")
-    console.print(f"[bold cyan]{'='*60}[/bold cyan]")
-    console.print(f"Timesteps: {args.timesteps:,}")
-    console.print(f"Environments: {args.n_envs}")
-    console.print(f"Evaders: {config.evader.num_evaders}")
-    console.print(f"Log directory: {log_dir}")
-    console.print(f"Model directory: {model_dir}")
-    console.print(f"[bold cyan]{'='*60}[/bold cyan]\n")
-    
-    # Create training and evaluation environments
-    env, eval_env, agents_per_env = build_envs(config, args, "evaders")
-    
-    policy_kwargs = dict(
-        net_arch=dict(
-            pi=list(config.training.policy_layers),
-            vf=list(config.training.value_layers),
-        )
-    )
-    
-    model = PPO(
-        "MlpPolicy",
-        env,
-        verbose=1,
-        learning_rate=config.training.learning_rate,
-        n_steps=config.training.n_steps,
-        batch_size=config.training.batch_size,
-        n_epochs=config.training.n_epochs,
-        gamma=config.training.gamma,
-        gae_lambda=config.training.gae_lambda,
-        clip_range=config.training.clip_range,
-        ent_coef=config.training.ent_coef,
-        policy_kwargs=policy_kwargs,
-        tensorboard_log=str(log_dir / "tensorboard"),
-        device=args.device,
-        seed=args.seed,  # also seeds every training game (game i gets seed + i)
-    )
-    
-    eval_callback = EvalCallback(
-        eval_env,
-        best_model_save_path=str(model_dir / "best"),
-        log_path=str(log_dir / "eval"),
-        eval_freq=max(1, config.training.eval_freq // args.n_envs),  # SB3 counts vec-env calls
-        n_eval_episodes=config.training.eval_episodes * agents_per_env,  # every agent ends its own episode
-        deterministic=True,
-    )
-    
-    checkpoint_callback = CheckpointCallback(
-        save_freq=max(1, config.training.save_freq // args.n_envs),  # SB3 counts vec-env calls
-        save_path=str(model_dir / "checkpoints"),
-        name_prefix="evader_model",
-    )
-    
-    callbacks = CallbackList([eval_callback, checkpoint_callback])
-    
-    console.print("\n[bold green]Starting evader training...[/bold green]")
-    model.learn(
-        total_timesteps=args.timesteps * agents_per_env,  # --timesteps counts game steps
-        callback=callbacks,
-        progress_bar=True,
-    )
-    
-    final_path = model_dir / "final" / "evader_model"
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    model.save(str(final_path))
-    console.print(f"\n[bold green]Training complete! Model saved to {final_path}[/bold green]")
-    
-    config.save(str(model_dir / "config.json"))
-    
-    env.close()
-    eval_env.close()
-    
-    return model
+    return train_team(config, args, "evaders")
 
 
 def train_alternating(config: MultiAgentConfig, args: argparse.Namespace):
     """
-    Train both pursuers and evaders with alternating phases.
-    
-    This creates a self-play dynamic where each side improves against the other.
+    Train both teams in alternating phases of config.training.alternating_steps game steps.
+
+    Each phase trains one team against the other team's heuristic (the environment has
+    no hook for a learned opponent yet), so this is two interleaved runs, not true self-play.
     """
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = f"{args.name}_selfplay{'_shared' if config.training.shared_policy else ''}_{timestamp}"
-    
-    log_dir = Path(config.log_dir) / run_name
-    model_dir = Path(config.model_dir) / run_name
-    log_dir.mkdir(parents=True, exist_ok=True)
-    model_dir.mkdir(parents=True, exist_ok=True)
-    
-    console.print(f"\n[bold magenta]{'='*60}[/bold magenta]")
-    console.print(f"[bold]Alternating Training (Self-Play): {run_name}[/bold]")
-    console.print(f"[bold magenta]{'='*60}[/bold magenta]")
-    console.print(f"Total timesteps: {args.timesteps:,}")
-    console.print(f"Alternating every: {config.training.alternating_steps:,} steps")
-    console.print(f"[bold magenta]{'='*60}[/bold magenta]\n")
-    
-    # Initialize both models
-    pursuer_env, pursuer_eval_env, pursuer_agents = build_envs(config, args, "pursuers")
-    evader_env, evader_eval_env, evader_agents = build_envs(config, args, "evaders")
-    pursuer_eval_env.close()
-    evader_eval_env.close()
-    
-    policy_kwargs = dict(
-        net_arch=dict(
-            pi=list(config.training.policy_layers),
-            vf=list(config.training.value_layers),
-        )
-    )
-    
-    pursuer_model = PPO(
-        "MlpPolicy",
-        pursuer_env,
-        verbose=0,
-        learning_rate=config.training.learning_rate,
-        n_steps=config.training.n_steps,
-        batch_size=config.training.batch_size,
-        policy_kwargs=policy_kwargs,
-        tensorboard_log=str(log_dir / "tensorboard_pursuers"),
-        seed=args.seed,
-    )
-    
-    evader_model = PPO(
-        "MlpPolicy",
-        evader_env,
-        verbose=0,
-        learning_rate=config.training.learning_rate,
-        n_steps=config.training.n_steps,
-        batch_size=config.training.batch_size,
-        policy_kwargs=policy_kwargs,
-        tensorboard_log=str(log_dir / "tensorboard_evaders"),
-        seed=args.seed,
-    )
-    
-    # Alternating training loop
-    total_steps = 0
-    phase_steps = config.training.alternating_steps
-    phase = 0
-    
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        console=console,
-    ) as progress:
-        task = progress.add_task("Training...", total=args.timesteps)
-        
-        while total_steps < args.timesteps:
-            if phase % 2 == 0:
-                # Train pursuers
-                console.print(f"\n[cyan]Phase {phase + 1}: Training PURSUERS[/cyan]")
-                pursuer_model.learn(
-                    total_timesteps=phase_steps * pursuer_agents,
-                    reset_num_timesteps=False,
-                    progress_bar=False,
-                )
-            else:
-                # Train evaders
-                console.print(f"\n[green]Phase {phase + 1}: Training EVADERS[/green]")
-                evader_model.learn(
-                    total_timesteps=phase_steps * evader_agents,
-                    reset_num_timesteps=False,
-                    progress_bar=False,
-                )
-            
-            total_steps += phase_steps
-            phase += 1
-            progress.update(task, completed=total_steps)
-            
-            # Save checkpoints
-            if phase % 4 == 0:  # Every 4 phases
-                pursuer_model.save(str(model_dir / f"pursuer_phase_{phase}"))
-                evader_model.save(str(model_dir / f"evader_phase_{phase}"))
-    
-    # Save final models
-    pursuer_model.save(str(model_dir / "final" / "pursuer_model"))
-    evader_model.save(str(model_dir / "final" / "evader_model"))
+    run_name = f"{args.name}_alternating_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    log_dir, model_dir = _dirs(config, run_name)
+    _banner(f"Alternating training: {run_name} (MAPPO)", config, args, log_dir, model_dir)
     config.save(str(model_dir / "config.json"))
-    
-    console.print(f"\n[bold green]Self-play training complete![/bold green]")
-    console.print(f"Models saved to {model_dir}")
-    
-    pursuer_env.close()
-    evader_env.close()
-    
-    return pursuer_model, evader_model
+    runs = [Run(config, args, "pursuers", log_dir, model_dir),
+            Run(config, args, "evaders", log_dir, model_dir)]
+    phase_steps = config.training.alternating_steps
+    done, phase = 0, 0
+    while done < args.timesteps:
+        run = runs[phase % 2]
+        console.print(f"\n[cyan]Phase {phase + 1}: training {run.team.upper()}[/cyan]")
+        run.learn(phase_steps)
+        done += phase_steps
+        phase += 1
+    for run in runs:
+        console.print(f"[bold green]{run.team}: final model {run.finish()}[/bold green]")
+    return runs[0].trainer.policy, runs[1].trainer.policy
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train multi-agent pursuit-evasion")
+    parser = argparse.ArgumentParser(description="Train multi-agent pursuit-evasion (MAPPO with memory)")
     
     # Training mode
     parser.add_argument(
         "--mode", type=str, default="pursuers",
         choices=["pursuers", "evaders", "alternating"],
-        help="Training mode: pursuers, evaders, or alternating (self-play)"
+        help="Training mode: pursuers, evaders, or alternating"
     )
     
     # Preset: "default" = TrainingConfig defaults, "quick" = short RL-mode pursuer run
     parser.add_argument(
         "--preset", type=str, default="default", choices=["default", "quick"],
-        help="Training preset (quick = ~1.5M steps, small net, frequent eval)"
+        help="Training preset (quick = ~1.5M game steps, tuned pursuer rewards)"
     )
     parser.add_argument(
         "--decision-mode", type=str, default=None, choices=["rl", "heuristic"],
@@ -427,25 +186,24 @@ def main():
     )
     parser.add_argument(
         "--device", type=str, default="cpu",
-        help="Torch device (cpu is fastest for these small MLPs; mps/cuda also accepted)"
-    )
-    
-    parser.add_argument(
-        "--shared-policy", action="store_true",
-        help="Parameter sharing: one network that each agent runs on its own observation "
-             "(src/shared_policy.py) instead of one network for the whole team"
+        help="Torch device (cpu is fastest for these small networks; cuda also accepted)"
     )
     parser.add_argument(
         "--team-reward-weight", type=float, default=None,
-        help="Shared policy only: per-agent reward = (1-w)*own + w*team mean (default 0.5)"
+        help="Per-agent reward = (1-w)*own + w*team mean (default 0.5)"
+    )
+    parser.add_argument(
+        "--no-lstm", action="store_true",
+        help="Memoryless actor (MLP only), for comparison with the LSTM actor"
     )
     
     # Training parameters (None = take from the config/preset)
-    parser.add_argument("--timesteps", type=int, default=None, help="Total timesteps")
-    parser.add_argument("--n-envs", type=int, default=None, help="Number of parallel environments")
+    parser.add_argument("--timesteps", type=int, default=None,
+                        help="Total game steps, summed over all parallel games")
+    parser.add_argument("--n-envs", type=int, default=None, help="Number of parallel games")
     parser.add_argument("--name", type=str, default="multi_agent", help="Experiment name")
     parser.add_argument("--seed", type=int, default=None,
-                        help="Seed for the network and the training games (game i gets seed + i)")
+                        help="Seed for the networks and the training games (game i gets seed + i)")
     
     # Environment overrides (None = keep the tuned values in src/multi_config.py)
     parser.add_argument("--num-stations", type=int, default=None, help="Number of stations")
@@ -487,10 +245,15 @@ def main():
     if args.detection_range is not None:
         config.evader.detection_range = args.detection_range
     apply_comms_args(config, args)
-    if args.shared_policy:
-        config.training.shared_policy = True
     if args.team_reward_weight is not None:
-        config.training.shared_team_reward_weight = args.team_reward_weight
+        config.training.team_reward_weight = args.team_reward_weight
+    if args.no_lstm:
+        config.training.use_lstm = False
+    if args.device == "cpu":
+        # The games run in worker processes; one thread here keeps the network from
+        # competing with them for cores (the networks are small, so this is also fastest).
+        import torch
+        torch.set_num_threads(1)
     if args.timesteps is None:
         args.timesteps = config.training.total_timesteps
     if args.n_envs is None:

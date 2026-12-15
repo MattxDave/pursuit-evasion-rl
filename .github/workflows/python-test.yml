@@ -34,7 +34,7 @@ jobs:
     - name: Run basic import tests
       run: |
         python -c "from src import config, agents, environment, geometry, rewards"
-        python -c "from src import multi_config, multi_agents, multi_environment, comms, shared_policy"
+        python -c "from src import multi_config, multi_agents, multi_environment, comms, team_env, mappo"
         echo "All imports successful!"
 
     - name: Run logic tests

@@ -7,7 +7,7 @@ Prints one markdown table row: captures per game, capture rate, pursuer wins,
 games with a station lost, average game length and the guard / return / chase
 share of the policy's decisions.
 
-    python tools/score_pursuers.py --model models/<run>/final/pursuer_model.zip \
+    python tools/score_pursuers.py --model models/<run>/final/pursuer_model.pt \
         --sensing radar --comms --radar-range 15 --num-evaders 5 --name "radio, seed 1"
     python tools/score_pursuers.py --model heuristic --seeds 100:130
 """
@@ -47,19 +47,20 @@ def play(job):
     torch.set_num_threads(1)
     model = None
     if args.model != "heuristic":
-        from stable_baselines3 import PPO
-        model = PPO.load(args.model, device="cpu")
-    from src.shared_policy import predict_team_actions
+        from src.mappo import load_team_controller
+        model = load_team_controller(args.model)
     out = []
     for seed in seeds:
         cfg = build_config(args)
         env = MultiAgentPursuitEnv(cfg, train_pursuers=model is not None, train_evaders=False)
         obs, _ = env.reset(seed=seed)
+        if model is not None:
+            model.reset()  # fresh LSTM memory every game
         modes = np.zeros(5)
         for t in range(cfg.arena.max_steps):
             a = None
             if model is not None:
-                a = predict_team_actions(model, obs["pursuers"], 2)
+                a = model.act(obs["pursuers"])
                 for m in np.asarray(a)[:, 0]:
                     modes[int(m)] += 1
             obs, _, term, trunc, _ = env.step({"pursuers": a})
@@ -73,7 +74,7 @@ def play(job):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--model", required=True, help="PPO .zip, or 'heuristic'")
+    p.add_argument("--model", required=True, help="MAPPO .pt model, or 'heuristic'")
     p.add_argument("--name", default=None, help="Row label (default: the model path)")
     p.add_argument("--preset", choices=["default", "quick"], default="quick")
     p.add_argument("--seeds", default="100:130", help="start:stop (stop excluded)")

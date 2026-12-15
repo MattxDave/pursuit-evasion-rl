@@ -24,7 +24,7 @@ from src.multi_agents import (
     PursuerState, EvaderRole
 )
 from src.multi_environment import (
-    MultiAgentPursuitEnv, PursuerTrainingEnv,
+    MultiAgentPursuitEnv,
     PURSUER_MODE_GUARD, PURSUER_MODE_RETURN, PURSUER_MODE_CHASE_FIRST,
     PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS,
 )
@@ -651,18 +651,6 @@ def test_rl_decision_mode():
         f"Space {env_h.action_space['pursuers'].__class__.__name__}, decision {info['pursuer_decision']}"
     )
     env_h.close()
-    
-    # Test 9: training wrapper flattens spaces consistently
-    w = PursuerTrainingEnv(config=config)
-    o, _ = w.reset(seed=1)
-    o2, r, _, _, _ = w.step(w.action_space.sample())
-    v.assert_true(
-        o.shape == (n * 28,) and o2.shape == (n * 28,) and np.isfinite(r) and
-        w.action_space.shape == (n * 2,),
-        "PursuerTrainingEnv flattens obs and MultiDiscrete actions",
-        f"obs {o.shape}, act {w.action_space.shape}"
-    )
-    w.close()
     
     return v
 
@@ -1316,26 +1304,26 @@ def test_comms_in_env():
             print(ex)
         v.assert_true(ok, f"Heuristic runs with radar-only sensing, comms {'on' if enabled else 'off'}")
 
-    # Shared policy picks up the 34-number observation
-    from src.shared_policy import make_shared_vec_env
+    # MAPPO's team view picks up the 34-number observation
+    from src.team_env import TeamEnv
     cfg = get_default_multi_config()
     cfg.comms.enabled = True
     cfg.comms.sensing = "radar"
-    venv = make_shared_vec_env(cfg, team="pursuers", n_games=1, seed=0, use_subprocess=False)
-    o = venv.reset()
-    v.assert_true(o.shape == (4, 34), "Shared policy sees 34 inputs per pursuer with comms on", str(o.shape))
-    venv.close()
+    o = TeamEnv(cfg, team="pursuers").reset(seed=0)
+    v.assert_true(o["obs"].shape == (4, 34), "Each pursuer's actor sees 34 inputs with comms on",
+                  str(o["obs"].shape))
     return v
 
 
-def test_shared_policy():
-    """Parameter sharing: one network per agent instead of one per team (src/shared_policy.py)."""
-    print("\n[Testing Shared Policy...]")
+def test_mappo():
+    """MAPPO with memory: shared LSTM actor, centralized critic (src/team_env.py, src/mappo.py)."""
+    print("\n[Testing MAPPO...]")
     v = LogicValidator()
-    from stable_baselines3 import PPO
-    from src.shared_policy import (
-        TeamEnv, SerialTeamVecEnv, SharedAgentVecEnv, make_shared_vec_env,
-        blend_team_rewards, predict_team_actions, is_shared_policy_model,
+    import tempfile
+    import torch
+    from src.team_env import TeamEnv, make_games, blend_team_rewards, global_state_dim
+    from src.mappo import (
+        MAPPOTrainer, MappoSettings, TeamController, load_policy, evaluate,
     )
 
     # Reward blend: w=0 individual, w=1 team mean, 0.5 halfway
@@ -1346,97 +1334,121 @@ def test_shared_policy():
     v.assert_true(np.isclose(blend_team_rewards(own, 0.5).sum(), own.sum()),
                   "Blending keeps the team total unchanged")
 
-    # TeamEnv returns the same per-agent rewards as the raw environment (w=0, same seed/actions)
+    # TeamEnv: actor obs are the raw per-pursuer obs, rewards match the raw environment (w=0)
     cfg = get_quick_pursuer_training_config()
     team_env = TeamEnv(config=cfg, team="pursuers", team_reward_weight=0.0)
     raw_env = MultiAgentPursuitEnv(config=cfg, train_pursuers=True, train_evaders=False)
-    t_obs, _ = team_env.reset(seed=7)
+    t_obs = team_env.reset(seed=7)
     r_obs, _ = raw_env.reset(seed=7)
-    v.assert_true(t_obs.shape == (raw_env.num_pursuers, 28), "Pursuer TeamEnv obs is (agents, 28)",
-                  f"got {t_obs.shape}")
-    v.assert_true(np.allclose(t_obs, r_obs['pursuers']), "TeamEnv obs rows are the raw per-pursuer obs")
+    n = raw_env.num_pursuers
+    v.assert_true(t_obs["obs"].shape == (n, 28), "Pursuer actor obs is (agents, 28)", str(t_obs["obs"].shape))
+    v.assert_true(np.allclose(t_obs["obs"], r_obs["pursuers"]), "Actor obs rows are the raw per-pursuer obs")
+    gdim = global_state_dim(raw_env)
+    v.assert_true(t_obs["state"].shape == (n, 28 + gdim), "Critic state is own obs + global state",
+                  str(t_obs["state"].shape))
+    v.assert_true(np.allclose(t_obs["state"][:, :28], t_obs["obs"]), "Critic state starts with the agent's own obs")
+    # The critic knows where every evader is, even under radar-only sensing
+    rcfg = get_quick_pursuer_training_config()
+    rcfg.comms.sensing = "radar"
+    rcfg.pursuer.radar_range = 1.0
+    blind = TeamEnv(config=rcfg, team="pursuers")
+    b_obs = blind.reset(seed=3)
+    ev0 = 28 + 3 + 6 * n  # first evader block in the critic state
+    v.assert_true(np.all(b_obs["obs"][:, 6:18] == 0.0) and np.any(b_obs["state"][:, ev0:ev0 + 2] != 0.0),
+                  "With 1 m radar the actor sees no evaders but the critic does")
     rng = np.random.default_rng(0)
     match = True
     for _ in range(30):
-        acts = rng.integers(0, [PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS], size=(raw_env.num_pursuers, 2))
+        acts = rng.integers(0, [PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS], size=(n, 2))
         _, t_rew, _, _, t_info = team_env.step(acts)
         _, r_rew, _, _, _ = raw_env.step({'pursuers': acts, 'evaders': None})
         match &= bool(np.allclose(t_rew, r_rew['pursuers'], atol=1e-5))
         match &= bool(np.isclose(t_info['team_reward'], r_rew['pursuers'].sum(), atol=1e-4))
     v.assert_true(match, "TeamEnv per-agent rewards match the raw environment step for step")
 
-    # SharedAgentVecEnv: one environment per agent, agents of a game finish together
-    short = get_quick_pursuer_training_config()
-    short.arena.max_steps = 6
-    venv = make_shared_vec_env(short, team="pursuers", n_games=2, seed=3,
-                               use_subprocess=False, monitor=False)
-    n_agents = venv.num_envs // 2
-    obs = venv.reset()
-    v.assert_true(venv.num_envs == 2 * raw_env.num_pursuers, "2 games x 4 pursuers = 8 environments",
-                  f"got {venv.num_envs}")
-    v.assert_true(obs.shape == (venv.num_envs, 28), "Shared VecEnv obs is one 28-number row per agent",
-                  f"got {obs.shape}")
-    v.assert_true(venv.action_space.shape == (2,), "Each agent takes one [mode, nudge] action")
-    done_steps = None
-    for step in range(6):
-        acts = np.array([venv.action_space.sample() for _ in range(venv.num_envs)])
-        obs, rew, dones, infos = venv.step(acts)
-        if dones.any():
-            done_steps = (step, dones.copy(), infos)
-            break
-    v.assert_true(done_steps is not None and done_steps[1].all(),
-                  "All agents of all games end on the same step at the time limit")
-    if done_steps is not None:
-        infos = done_steps[2]
-        v.assert_true(all(np.asarray(i['terminal_observation']).shape == (28,) for i in infos),
-                      "Each agent gets its own terminal observation")
-        v.assert_true([i['agent_index'] for i in infos[:n_agents]] == list(range(n_agents)),
-                      "Agent index follows the environment order within a game")
-    venv.close()
-
-    # Seeding: the same seed gives the same games, a different seed different ones
-    def first_obs(seed):
-        env = make_shared_vec_env(cfg, team="pursuers", n_games=2, seed=seed,
-                                  use_subprocess=False, monitor=False)
-        o = env.reset()
-        env.close()
-        return o
-    o_a, o_b, o_c = first_obs(11), first_obs(11), first_obs(12)
-    v.assert_true(np.allclose(o_a, o_b), "Same seed gives identical starting games")
-    v.assert_true(not np.allclose(o_a, o_c), "A different seed gives different games")
-    v.assert_true(not np.allclose(o_a[:4], o_a[4:]), "Each game in a run gets its own seed")
-
-    # Captured evaders: zero observation, zero reward afterwards
+    # Captured evaders: inactive, zero observation, zero reward afterwards
     ev_env = TeamEnv(config=cfg, team="evaders")
     ev_env.reset(seed=5)
     ev_env.multi_env.evaders[0].is_captured = True
     e_obs, e_rew, _, _, _ = ev_env.step(np.tile([1.0, 0.0, 0.0], (ev_env.n_agents, 1)))
-    v.assert_true(e_obs.shape == (ev_env.n_agents, 40), "Evader TeamEnv obs is (agents, 40)")
-    v.assert_true(np.all(e_obs[0] == 0.0) and e_rew[0] == 0.0,
-                  "A captured evader sees zeros and earns nothing",
-                  f"obs sum {np.abs(e_obs[0]).sum()}, reward {e_rew[0]}")
-    v.assert_true(np.any(e_obs[1] != 0.0), "Free evaders keep their observations")
+    v.assert_true(e_obs["obs"].shape == (ev_env.n_agents, 40), "Evader actor obs is (agents, 40)")
+    v.assert_true(np.all(e_obs["obs"][0] == 0.0) and e_rew[0] == 0.0 and not e_obs["active"][0],
+                  "A captured evader is inactive, sees zeros and earns nothing")
+    v.assert_true(np.any(e_obs["obs"][1] != 0.0) and e_obs["active"][1], "Free evaders stay active")
 
-    # PPO trains on it, and predict_team_actions handles shared and team-level models
-    tiny = make_shared_vec_env(cfg, team="pursuers", n_games=1, seed=1, use_subprocess=False)
-    shared_model = PPO("MlpPolicy", tiny, n_steps=16, batch_size=32, n_epochs=1,
-                       policy_kwargs=dict(net_arch=[16]), device="cpu", verbose=0)
-    shared_model.learn(total_timesteps=128)
-    v.assert_true(shared_model.num_timesteps >= 128, "PPO trains on the shared-policy VecEnv")
-    tiny.close()
-    team_obs = r_obs['pursuers']
-    v.assert_true(is_shared_policy_model(shared_model, team_obs), "Shared model detected by its 28-number input")
-    shared_acts = predict_team_actions(shared_model, team_obs, 2)
-    v.assert_true(shared_acts.shape == (raw_env.num_pursuers, 2), "Shared model gives one action row per pursuer")
-    # Same network, any team size: 6 pursuers' observations still work
+    # Parallel games: seeding, and every game ends and restarts on its own
+    def first_obs(seed):
+        g = make_games(cfg, "pursuers", n_games=2, seed=seed, use_subprocess=False)
+        o = g.reset()["obs"]
+        g.close()
+        return o
+    o_a, o_b, o_c = first_obs(11), first_obs(11), first_obs(12)
+    v.assert_true(np.allclose(o_a, o_b), "Same seed gives identical starting games")
+    v.assert_true(not np.allclose(o_a, o_c), "A different seed gives different games")
+    v.assert_true(not np.allclose(o_a[0], o_a[1]), "Each game in a run gets its own seed")
+    short = get_quick_pursuer_training_config()
+    short.arena.max_steps = 6
+    g = make_games(short, "pursuers", n_games=2, seed=3, use_subprocess=False)
+    g.reset()
+    ended = None
+    for step in range(6):
+        _, rew, done, infos = g.step(rng.integers(0, 2, size=(2, n, 2)))
+        if done.any():
+            ended = (done, infos)
+            break
+    v.assert_true(ended is not None and ended[0].all() and all("episode" in i for i in ended[1]),
+                  "Games end at the time limit and report their episode")
+    g.close()
+
+    # A short training run: the update runs, the model saves, loads and plays
+    torch.manual_seed(0)
+    s = MappoSettings(n_steps=32, chunk_len=8, n_epochs=2, num_minibatches=2,
+                      policy_layers=(32,), value_layers=(32,), lstm_hidden=16)
+    g = make_games(cfg, "pursuers", n_games=2, seed=1, use_subprocess=False)
+    trainer = MAPPOTrainer("pursuers", g.spec, s, seed=1, log=lambda m: None)
+    before = [p.detach().clone() for p in trainer.policy.parameters()]
+    trainer.learn(g, 64)
+    g.close()
+    v.assert_true(trainer.game_steps == 64 and trainer.updates == 1, "MAPPO collects 2 games x 32 steps per update",
+                  f"steps {trainer.game_steps}, updates {trainer.updates}")
+    changed = any(not torch.equal(a, b) for a, b in zip(before, trainer.policy.parameters()))
+    v.assert_true(changed, "MAPPO update changes the actor and critic weights")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = trainer.policy.save(Path(tmp) / "pursuer_model")
+        policy = load_policy(path)
+    v.assert_true(path.suffix == ".pt" and policy.settings.lstm_hidden == 16, "Model saves and loads as .pt")
+    ctrl = TeamController(policy)
+    team_obs = r_obs["pursuers"]
+    a1 = ctrl.act(team_obs)
+    v.assert_true(a1.shape == (n, 2) and a1.dtype.kind == "i", "Controller gives one [mode, nudge] row per pursuer")
+    # Memory: the same observation can give a different hidden state after a history
+    h_first = ctrl._hc[0].clone()
+    ctrl.act(team_obs)
+    v.assert_true(not torch.allclose(h_first, ctrl._hc[0]), "Each pursuer's LSTM memory carries over between steps")
+    ctrl.reset()
+    ctrl.act(team_obs)
+    v.assert_true(torch.allclose(h_first, ctrl._hc[0]), "reset() clears the memory for a new game")
     six = np.concatenate([team_obs, team_obs[:2]])
-    v.assert_true(predict_team_actions(shared_model, six, 2).shape == (6, 2),
-                  "Shared model works with a different number of pursuers")
-    team_model = PPO("MlpPolicy", PursuerTrainingEnv(config=cfg), n_steps=16, batch_size=16,
-                     policy_kwargs=dict(net_arch=[16]), device="cpu", verbose=0)
-    v.assert_true(not is_shared_policy_model(team_model, team_obs), "Team-level model detected by its 112-number input")
-    v.assert_true(predict_team_actions(team_model, team_obs, 2).shape == (raw_env.num_pursuers, 2),
-                  "Team-level model still predicts through the same helper")
+    v.assert_true(ctrl.act(six).shape == (6, 2), "The same network runs a team of 6 pursuers")
+    try:
+        load_policy(Path("old_model.zip"))
+        old_rejected = False
+    except ValueError:
+        old_rejected = True
+    v.assert_true(old_rejected, "Old SB3 .zip models are refused with a clear message")
+    ecfg = get_quick_pursuer_training_config()
+    ecfg.arena.max_steps = 20
+    r = evaluate(policy, ecfg, "pursuers", [1])
+    v.assert_true(r["length"] == 20 and np.isfinite(r["team_reward"]), "evaluate() plays a full game")
+
+    # Memoryless variant still trains (for comparisons)
+    s2 = MappoSettings(n_steps=16, n_epochs=1, num_minibatches=1, policy_layers=(16,),
+                       value_layers=(16,), use_lstm=False)
+    g = make_games(cfg, "evaders", n_games=1, seed=2, use_subprocess=False)
+    t2 = MAPPOTrainer("evaders", g.spec, s2, seed=2, log=lambda m: None)
+    t2.learn(g, 16)
+    g.close()
+    v.assert_true(t2.updates == 1, "MAPPO trains evaders (Box actions) without memory")
     return v
 
 
@@ -1461,7 +1473,7 @@ def run_all_tests():
     all_validators.append(test_reward_trace_fixes())
     all_validators.append(test_visuals_smoke())
     all_validators.append(test_edge_cases())
-    all_validators.append(test_shared_policy())
+    all_validators.append(test_mappo())
     all_validators.append(test_comms_broker())
     all_validators.append(test_comms_in_env())
     

@@ -19,11 +19,10 @@ from collections import deque
 from typing import Optional
 import time
 
-from stable_baselines3 import PPO
 
 from src.multi_config import MultiAgentConfig, get_default_multi_config
 from src.multi_environment import MultiAgentPursuitEnv
-from src.shared_policy import predict_team_actions
+from src.mappo import load_team_controller
 from src.multi_agents import PursuerState, EvaderRole
 
 
@@ -89,8 +88,8 @@ class CleanVisualizer:
         )
         
         # Load models
-        self.pursuer_model = PPO.load(pursuer_model_path) if pursuer_model_path else None
-        self.evader_model = PPO.load(evader_model_path) if evader_model_path else None
+        self.pursuer_model = load_team_controller(pursuer_model_path)
+        self.evader_model = load_team_controller(evader_model_path)
         
         # Setup figure - wide layout with side panel
         plt.style.use('default')
@@ -451,6 +450,9 @@ class CleanVisualizer:
     def run_episode(self, render_delay: float = 0.05, save_video: Optional[str] = None):
         """Run a full episode."""
         obs, info = self.env.reset()
+        for model in (self.pursuer_model, self.evader_model):
+            if model is not None:
+                model.reset()  # clear each agent's LSTM memory
         
         frames = []
         step = 0
@@ -465,12 +467,12 @@ class CleanVisualizer:
             p_act = None
             e_act = None
             
-            # Works with team-level and shared-policy (one network per agent) models alike
+            # MAPPO models: each agent runs the shared network on its own observation
             if self.pursuer_model:
-                p_act = predict_team_actions(self.pursuer_model, obs['pursuers'], 2)
+                p_act = self.pursuer_model.act(obs['pursuers'])
             
             if self.evader_model:
-                e_act = predict_team_actions(self.evader_model, obs['evaders'], 3)
+                e_act = self.evader_model.act(obs['evaders'])
             
             # Step
             obs, rewards, term, trunc, info = self.env.step({

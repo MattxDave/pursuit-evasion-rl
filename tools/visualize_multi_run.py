@@ -14,7 +14,6 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 from matplotlib.collections import LineCollection
-from stable_baselines3 import PPO
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -22,7 +21,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.multi_config import get_default_multi_config, MultiAgentConfig
 from src.multi_environment import MultiAgentPursuitEnv
-from src.shared_policy import predict_team_actions
+from src.mappo import TeamController, load_team_controller
 from src.multi_agents import PursuerState, EvaderRole
 
 
@@ -261,8 +260,8 @@ class LiveVisualizer(MultiAgentVisualizer):
         self.env = None
         
     def run_episode(self, env: MultiAgentPursuitEnv, 
-                    pursuer_model: Optional[PPO] = None,
-                    evader_model: Optional[PPO] = None,
+                    pursuer_model: Optional[TeamController] = None,
+                    evader_model: Optional[TeamController] = None,
                     save_path: Optional[str] = None):
         """Run and visualize a single episode."""
         self.env = env
@@ -514,11 +513,11 @@ def run_visualization(config: MultiAgentConfig,
     
     if pursuer_model_path:
         print(f"Loading pursuer model from {pursuer_model_path}")
-        pursuer_model = PPO.load(pursuer_model_path)
+        pursuer_model = load_team_controller(pursuer_model_path)
     
     if evader_model_path:
         print(f"Loading evader model from {evader_model_path}")
-        evader_model = PPO.load(evader_model_path)
+        evader_model = load_team_controller(evader_model_path)
     
     # Create environment
     env = MultiAgentPursuitEnv(config)
@@ -546,8 +545,8 @@ def run_visualization(config: MultiAgentConfig,
 
 
 def collect_trajectory(env: MultiAgentPursuitEnv, config: MultiAgentConfig,
-                       pursuer_model: Optional[PPO] = None,
-                       evader_model: Optional[PPO] = None) -> TrajectoryData:
+                       pursuer_model: Optional[TeamController] = None,
+                       evader_model: Optional[TeamController] = None) -> TrajectoryData:
     """Collect trajectory data without visualization.
     
     Note: Models are trained with flattened observation/action spaces.
@@ -556,6 +555,9 @@ def collect_trajectory(env: MultiAgentPursuitEnv, config: MultiAgentConfig,
     """
     # Reset first to initialize agents
     obs, info = env.reset()
+    for model in (pursuer_model, evader_model):
+        if model is not None:
+            model.reset()  # clear each agent's LSTM memory
     
     n_pursuers = len(env.pursuers)
     n_evaders = len(env.evaders)
@@ -590,15 +592,14 @@ def collect_trajectory(env: MultiAgentPursuitEnv, config: MultiAgentConfig,
         evader_obs_all = obs['evaders']    # Shape: (n_evaders, obs_dim)
         
         if pursuer_model:
-            # Team-level or shared-policy model
-            actions['pursuers'] = predict_team_actions(pursuer_model, pursuer_obs_all, 2)
+            actions['pursuers'] = pursuer_model.act(pursuer_obs_all)
         else:
             # Use heuristic - None tells env to use built-in heuristic
             actions['pursuers'] = None
         
         if evader_model:
-            # Team-level or shared-policy model; evader actions are [throttle, heading, scatter]
-            actions['evaders'] = predict_team_actions(evader_model, evader_obs_all, 3)
+            # evader actions are [throttle, heading, scatter]
+            actions['evaders'] = evader_model.act(evader_obs_all)
         else:
             # Use heuristic - None tells env to use built-in heuristic
             actions['evaders'] = None
