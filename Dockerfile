@@ -29,5 +29,5 @@ COPY . .
 # Create runtime directories
 RUN mkdir -p models logs eval_comparison
 
-# Default command - show robust training help
-CMD ["python", "train_robust.py", "--help"]
+# Default command - show multi-agent training help
+CMD ["python", "train_multi.py", "--help"]

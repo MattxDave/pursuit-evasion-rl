@@ -263,8 +263,7 @@ def load_policy(path, device="cpu") -> MappoPolicy:
     path = Path(path)
     if path.suffix == ".zip":
         raise ValueError(
-            f"{path} is an old Stable-Baselines3 model. The team-policy and SB3 shared-policy "
-            "trainers were replaced by MAPPO; retrain with train_multi.py to get a .pt model.")
+            f"{path} is not a MAPPO model. Train one with train_multi.py; it saves .pt files.")
     if not path.exists() and path.with_suffix(".pt").exists():
         path = path.with_suffix(".pt")
     blob = torch.load(path, map_location=device, weights_only=False)
@@ -315,6 +314,32 @@ class TeamController:
         if isinstance(self.policy.action_space, spaces.Box):
             a = np.clip(a, self.policy.action_space.low, self.policy.action_space.high)
         return a
+
+
+def model_config(path):
+    """
+    The game settings a saved model was trained on (a MultiAgentConfig), or None.
+
+    train_multi.py stores them inside the .pt file; for older .pt files the run's
+    config.json (two folders up, e.g. models/<run>/best/pursuer_model.pt) is used.
+    The simulators start from these settings, so a model trained with radar-only
+    sensing, the radio or 5 evaders plays the game it was trained on.
+    """
+    from .multi_config import MultiAgentConfig
+    if not path:
+        return None
+    path = Path(path)
+    if not path.exists() and path.with_suffix(".pt").exists():
+        path = path.with_suffix(".pt")
+    if path.suffix == ".pt" and path.exists():
+        blob = torch.load(path, map_location="cpu", weights_only=False)
+        data = (blob.get("extra") or {}).get("config")
+        if data:
+            return MultiAgentConfig.from_dict(data)
+    for cfg_path in (path.parent.parent / "config.json", path.parent / "config.json"):
+        if cfg_path.exists():
+            return MultiAgentConfig.load(str(cfg_path))
+    return None
 
 
 def load_team_controller(path: Optional[str], deterministic: bool = True) -> Optional[TeamController]:

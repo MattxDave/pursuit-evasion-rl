@@ -75,7 +75,7 @@ This makes learning much faster and more stable than learning raw steering, beca
 |---|---|---|
 | **Python 3** | Everything | Standard language for RL research. |
 | **Gymnasium** | Base class and interface for the environments (`reset`, `step`, observation and action spaces) | It is the standard environment API, so any RL library can train on these environments. |
-| **Stable-Baselines3** | PPO for Game 1 (`train.py`, `train_robust.py`) | A reliable, well-tested PPO for the single-agent game. |
+| **Stable-Baselines3** | PPO for Game 1 (`train.py`) | A reliable, well-tested PPO for the single-agent game. |
 | **PyTorch** | Neural networks; Game 2's MAPPO trainer (`src/mappo.py`) is written directly in it | MAPPO's centralized critic and LSTM actor do not fit Stable-Baselines3's single-agent PPO. |
 | **NumPy** | All vector maths: positions, velocities, distances | Fast array arithmetic. |
 | **Matplotlib** | All drawing: live views, recordings, plots | Works everywhere, including headless (no screen) for recordings and tests. |
@@ -113,7 +113,6 @@ pur/
 │
 ├── train.py                      Train Game 1
 ├── train_multi.py                Train Game 2 (pursuers, evaders, or alternating)
-├── train_robust.py               Game 2 with curriculum + randomisation (currently broken, see §16)
 │
 ├── simulate.py                   Watch / benchmark a trained Game 1 model
 ├── compare_hybrid_vs_classical.py  Game 1: learned policy vs pure formula
@@ -535,11 +534,7 @@ python train_multi.py --mode pursuers --preset quick --name mode_rl_v1
 
 After each update it prints game steps per second, the recent team reward, capture rate and share of games with a station lost. Every `eval_freq` game steps it plays `eval_episodes` fixed games and keeps the best model.
 
-### `train_robust.py`: Game 2 with curriculum and randomisation
-
-The intended design is three phases: train evaders against heuristic pursuers, train pursuers, then alternate rounds of both. It adds a curriculum (pursuer speed stepped up over four phases) and domain randomisation (speeds ±15%, arena size and sensor ranges ±10%).
-
-**This script does not currently run.** See §16.
+There are two training scripts, one per game: `train.py` for Game 1 and `train_multi.py` for Game 2.
 
 ---
 
@@ -627,7 +622,7 @@ Saved models only load against the observation and action layout they were train
 | File | Purpose |
 |---|---|
 | `Dockerfile` | Builds an image on Python 3.11 with the dependencies and the code. |
-| `docker-compose.yml` | Named services: `train-robust`, `train-multi`, `test` (runs `test_logic.py`) and `dev` (a shell with the repo mounted). |
+| `docker-compose.yml` | Named services: `train-pursuers` (MAPPO pursuers, quick preset), `train-multi` (alternating), `test` (runs `test_logic.py`) and `dev` (a shell with the repo mounted). |
 | `.dockerignore` | Keeps models, logs, videos and the virtual environment out of the image. |
 | `requirements.txt` | Python dependencies. |
 | `.gitignore` | Keeps outputs and caches out of Git. |
@@ -670,7 +665,6 @@ python simulate_multi.py --preset quick --episodes 10 --no-render \
 
 These are worth knowing before presenting the project or building on it.
 
-- **`train_robust.py` crashes at start.** It passes the raw two-team environment to PPO, which rejects it: `AssertionError: The algorithm only supports (Box, Discrete, MultiDiscrete, MultiBinary) as action spaces but Dict(...) was provided`. It would need to be rebuilt on the MAPPO trainer (`src/mappo.py`) that `train_multi.py` uses. The `train-robust` Docker Compose service runs this script, so it fails the same way.
 - **"Self-play" does not yet pit the two learned policies against each other.** In `alternating` mode the pursuer policy always trains against heuristic evaders and the evader policy against heuristic pursuers. The two networks take turns training but never meet during training. They can be loaded together in the viewers.
 - **The decoy role is never assigned during a game.** `FlockController.assign_decoy()` exists and is tested, and the environment has decoy rewards and observation slots, but nothing calls it in play. The evader's third action is described as a decoy signal in some comments but actually works as the scatter signal.
 - **Several config fields are defined but have no effect**, for example `goal_attraction`, `leader_rotation`, `return_to_station_bonus`, `leave_station_unguarded` and `max_time_away_from_station`. No code reads them to change behaviour. They are kept because saved `config.json` files contain them.

@@ -77,7 +77,7 @@ def load_model(paths: List[Path], env: MultiAgentPursuitEnv):
     for path in paths:
         try:
             policy = load_policy(path)
-        except Exception as e:  # partial file, old SB3 .zip, ...
+        except Exception as e:  # partial file, wrong format, ...
             print(f"  could not load {path.name}: {type(e).__name__}: {e}")
             continue
         if policy.action_space != env.pursuer_action_space:

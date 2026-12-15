@@ -8,7 +8,7 @@ Visuals only: nothing here changes agent behaviour.
 
 Usage:
     python simulate_multi.py                                    # one heuristic episode, rendered
-    python simulate_multi.py --preset quick --pursuer-model models/<run>/best/pursuer_model.pt
+    python simulate_multi.py --pursuer-model models/<run>/final/pursuer_model.pt
     python simulate_multi.py --episodes 10 --no-render          # batch stats only
     python simulate_multi.py --save-video demo.gif              # record (GIF needs nothing extra)
     python simulate_multi.py --save-video demo.mp4              # MP4 if ffmpeg is on PATH, else falls back to GIF
@@ -257,7 +257,19 @@ class EliteMultiAgentSimulator:
 
 
 def build_config(args) -> MultiAgentConfig:
-    config = get_quick_pursuer_training_config() if args.preset == "quick" else get_default_multi_config()
+    """
+    The scenario: the one the pursuer (else evader) model was trained on, when a model
+    is given and --preset is not; otherwise the preset. Flags passed on the command line
+    (--num-evaders, --sensing, --comms, ...) are applied on top.
+    """
+    from src.mappo import model_config
+    config = None
+    if args.preset is None:
+        config = model_config(args.pursuer_model) or model_config(args.evader_model)
+        if config is not None:
+            print("Scenario: the one the model was trained on")
+    if config is None:
+        config = get_quick_pursuer_training_config() if args.preset == "quick" else get_default_multi_config()
     if args.num_stations is not None:
         config.station.num_stations = args.num_stations
     if args.num_evaders is not None:
@@ -269,8 +281,8 @@ def build_config(args) -> MultiAgentConfig:
 
 def main():
     parser = argparse.ArgumentParser(description="Multi-agent pursuit simulation, batch evaluation and recording")
-    parser.add_argument("--preset", choices=["default", "quick"], default="default",
-                        help="Scenario config; 'quick' matches the RL training preset")
+    parser.add_argument("--preset", choices=["default", "quick"], default=None,
+                        help="Scenario (default: the one the model was trained on, else 'default')")
     parser.add_argument("--pursuer-model", type=str, default=None, help="MAPPO .pt model for pursuers (else heuristic)")
     parser.add_argument("--evader-model", type=str, default=None, help="MAPPO .pt model for evaders (else heuristic)")
     parser.add_argument("--episodes", type=int, default=1)

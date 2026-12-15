@@ -84,6 +84,9 @@ def evaluate_models(config: MultiAgentConfig,
     
     for ep in range(num_episodes):
         obs, info = env.reset()
+        for model in (pursuer_model, evader_model):
+            if model is not None:
+                model.reset()  # clear each agent's LSTM memory
         done = False
         step = 0
         
@@ -102,30 +105,11 @@ def evaluate_models(config: MultiAgentConfig,
         escaped_evaders = set()
         
         while not done:
-            actions = {}
-            
-            # Pursuer actions
-            if pursuer_model:
-                for i in range(n_pursuers):
-                    p_obs = env._get_pursuer_obs(i)
-                    action, _ = pursuer_model.predict(p_obs, deterministic=True)
-                    actions[f'pursuer_{i}'] = action
-            else:
-                for i in range(n_pursuers):
-                    actions[f'pursuer_{i}'] = env.action_space[f'pursuer_{i}'].sample()
-            
-            # Evader actions
-            if evader_model:
-                for i in range(n_evaders):
-                    if env.evaders[i].role not in [EvaderRole.CAPTURED, EvaderRole.ESCAPED]:
-                        e_obs = env._get_evader_obs(i)
-                        action, _ = evader_model.predict(e_obs, deterministic=True)
-                        actions[f'evader_{i}'] = action
-                    else:
-                        actions[f'evader_{i}'] = np.zeros(2)
-            else:
-                for i in range(n_evaders):
-                    actions[f'evader_{i}'] = env.action_space[f'evader_{i}'].sample()
+            # Models act on their own team's observations; None = built-in heuristic
+            actions = {
+                'pursuers': pursuer_model.act(obs['pursuers']) if pursuer_model else None,
+                'evaders': evader_model.act(obs['evaders']) if evader_model else None,
+            }
             
             obs, reward, terminated, truncated, info = env.step(actions)
             done = terminated or truncated
@@ -307,7 +291,8 @@ def plot_evaluation_dashboard(stats: Dict, config: MultiAgentConfig,
         labels_box.append('First Escape')
     
     if data_to_plot:
-        bp = ax4.boxplot(data_to_plot, labels=labels_box, patch_artist=True)
+        bp = ax4.boxplot(data_to_plot, patch_artist=True)
+        ax4.set_xticks(range(1, len(labels_box) + 1), labels_box)  # works on every matplotlib version
         colors_box = ['#e41a1c', '#377eb8']
         for patch, color in zip(bp['boxes'], colors_box[:len(data_to_plot)]):
             patch.set_facecolor(color)
@@ -495,7 +480,10 @@ def main():
     
     args = parser.parse_args()
     
-    config = get_default_multi_config()
+    from src.mappo import model_config
+    # Play the scenario the model was trained on (radar, radio, team sizes), if one is given
+    config = (model_config(args.pursuer_model) or model_config(args.evader_model)
+              or get_default_multi_config())
     
     Path(args.save_dir).mkdir(parents=True, exist_ok=True)
     

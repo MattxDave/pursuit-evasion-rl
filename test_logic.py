@@ -1413,9 +1413,18 @@ def test_mappo():
                   f"steps {trainer.game_steps}, updates {trainer.updates}")
     changed = any(not torch.equal(a, b) for a, b in zip(before, trainer.policy.parameters()))
     v.assert_true(changed, "MAPPO update changes the actor and critic weights")
+    from src.mappo import model_config
     with tempfile.TemporaryDirectory() as tmp:
-        path = trainer.policy.save(Path(tmp) / "pursuer_model")
+        scen = get_quick_pursuer_training_config()
+        scen.evader.num_evaders = 5
+        scen.comms.sensing = "radar"
+        path = trainer.policy.save(Path(tmp) / "pursuer_model", extra={"config": scen.to_dict()})
         policy = load_policy(path)
+        back = model_config(path)
+        no_cfg = model_config(trainer.policy.save(Path(tmp) / "plain" / "pursuer_model"))
+    v.assert_true(back is not None and back.evader.num_evaders == 5 and back.comms.sensing == "radar",
+                  "A saved model carries the scenario it was trained on")
+    v.assert_true(no_cfg is None, "A model without a stored scenario gives None (simulators use the preset)")
     v.assert_true(path.suffix == ".pt" and policy.settings.lstm_hidden == 16, "Model saves and loads as .pt")
     ctrl = TeamController(policy)
     team_obs = r_obs["pursuers"]
@@ -1435,7 +1444,7 @@ def test_mappo():
         old_rejected = False
     except ValueError:
         old_rejected = True
-    v.assert_true(old_rejected, "Old SB3 .zip models are refused with a clear message")
+    v.assert_true(old_rejected, ".zip files are refused with a clear message")
     ecfg = get_quick_pursuer_training_config()
     ecfg.arena.max_steps = 20
     r = evaluate(policy, ecfg, "pursuers", [1])

@@ -1,11 +1,11 @@
 # Pursuit-Evasion RL
 
-Reinforcement learning environments and simulators for single-agent and multi-agent pursuit-evasion experiments. The active focus is the multi-agent setting: guarded stations, coordinated pursuers, flocking evaders, self-play training, and robust curriculum runs.
+Reinforcement learning environments and simulators for single-agent and multi-agent pursuit-evasion experiments. The active focus is the multi-agent setting: guarded stations, coordinated pursuers with memory and a simulated radio, and flocking evaders.
 
 ## Overview
 
 - **Single-agent pipeline**: `train.py` and `simulate.py`
-- **Multi-agent pipeline**: `train_multi.py`, `train_robust.py`, `simulate_multi.py`, `simulate_clean.py`, and `live_simulation.py`
+- **Multi-agent pipeline**: `train_multi.py` (MAPPO), `simulate_multi.py`, `simulate_clean.py`, and `live_simulation.py`
 - **Utility scripts**: `tools/` contains dashboards, validation helpers, and GitHub packaging helpers
 - **Core environment code**: `src/`
 - **Generated artifacts**: `logs/` and `models/`
@@ -23,6 +23,9 @@ pur/
 │   ├── multi_agents.py
 │   ├── multi_config.py
 │   ├── multi_environment.py
+│   ├── team_env.py
+│   ├── mappo.py
+│   ├── comms.py
 │   └── rewards.py
 ├── tools/
 │   ├── check_multi_env.py
@@ -31,7 +34,6 @@ pur/
 │   └── visualize_multi_run.py
 ├── train.py
 ├── train_multi.py
-├── train_robust.py
 ├── simulate.py
 ├── simulate_multi.py
 ├── simulate_clean.py
@@ -86,8 +88,9 @@ python train_multi.py --mode alternating --timesteps 1000000
   `final/pursuer_model.pt` and `checkpoints/pursuer_model_<steps>.pt`. Load one in your own
   code with `TeamController(load_policy(path))`; call `reset()` at the start of each game
   and `act(obs["pursuers"])` every step.
-- Older Stable-Baselines3 `.zip` models (the team policy and the SB3 shared policy) are no
-  longer supported and are refused with a message; retrain to get a `.pt` model.
+- Every saved model also stores the game settings it was trained with. The simulators and
+  viewers use them automatically, so a model trained with radar-only sensing, the radio or
+  5 evaders plays that same game. Pass `--preset` or scenario flags to override.
 - `--timesteps` counts game steps over all parallel games (`--n-envs`).
 - `--seed N` seeds the networks and every training game (game i gets N + i).
 - Each agent's reward is `(1 - w) * own + w * team mean`, with `w` from
@@ -99,13 +102,14 @@ python train_multi.py --mode alternating --timesteps 1000000
 - Captured evaders keep their slot until the game ends; they are masked out of the update.
 - On CPU the trainer uses one torch thread and one worker process per game. Use as many
   games as you have cores.
-- Hard scenario (15 m radar, 5 evaders, radio; 1.5M game steps, seed 0, same 30 games as
-  the earlier radio comparison), final models:
+- Hard scenario (15 m radar, 5 evaders, radio; 1.5M game steps, seed 0), final model on 30
+  fixed games (seeds 100-129):
 
-  | Pursuers | Wins | Stations lost | Wins, 0.5 s delay + 20% loss | Wins, every report lost |
-  | --- | --- | --- | --- | --- |
-  | Old SB3 shared policy | 30 / 30 | 0 | 28 / 30 | 24 / 30 (4 lost) |
-  | MAPPO + LSTM | 30 / 30 | 0 | 30 / 30 | 27 / 30 (1 lost) |
+  | Radio | Wins | Stations lost |
+  | --- | --- | --- |
+  | Normal (0.2 s delay) | 30 / 30 | 0 |
+  | 0.5 s delay, 20% of reports lost | 30 / 30 | 0 |
+  | Every report lost | 27 / 30 | 1 |
 
 - Run `python tools/action_histogram.py --run models/<run>` after training to check that the
   policy has not collapsed into parking on its station.
@@ -214,9 +218,9 @@ python test_logic.py
   - The pursuer observation is 28 features (own-state one-hot and station capture progress were added).
     Models saved before this change do not load against the new spaces.
 - **Evaders**: operate as a flock with leader / follower / decoy roles and goal-seeking pressure toward stations.
-- **Training modes**:
-  - `train_multi.py` runs straightforward self-play or side-specific training.
-  - `train_robust.py` adds curriculum learning and domain randomization.
+- **Training scripts**: there are two, one per game.
+  - `train.py` trains the single-agent game (one pursuer, one evader, Stable-Baselines3 PPO).
+  - `train_multi.py` trains the multi-agent game (MAPPO with memory): pursuers, evaders, or both in turns.
 
 ## Docker
 
@@ -228,14 +232,14 @@ The repo includes a Docker setup for reproducible training and sharing. The imag
 docker build -t pursuit-evasion-rl .
 ```
 
-### Run Robust Training
+### Run Pursuer Training
 
 ```bash
 docker run --rm \
   -v "$PWD/models:/app/models" \
   -v "$PWD/logs:/app/logs" \
   pursuit-evasion-rl \
-  python train_robust.py --timesteps 1000000 --n-envs 8
+  python train_multi.py --mode pursuers --preset quick --n-envs 8
 ```
 
 ### Run Alternating Self-Play
@@ -251,7 +255,7 @@ docker run --rm \
 ### Docker Compose
 
 ```bash
-docker compose up train-robust
+docker compose up train-pursuers
 docker compose run --rm test
 docker compose run --rm dev
 ```

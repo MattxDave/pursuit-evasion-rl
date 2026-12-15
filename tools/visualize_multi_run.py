@@ -282,6 +282,9 @@ class LiveVisualizer(MultiAgentVisualizer):
         
         # Reset environment
         obs, info = env.reset()
+        for model in (pursuer_model, evader_model):
+            if model is not None:
+                model.reset()  # clear each agent's LSTM memory
         done = False
         step = 0
         
@@ -329,28 +332,9 @@ class LiveVisualizer(MultiAgentVisualizer):
             # Get actions
             actions = {}
             
-            # Pursuer actions
-            if pursuer_model is not None:
-                for i, p in enumerate(env.pursuers):
-                    p_obs = env._get_pursuer_obs(i)
-                    action, _ = pursuer_model.predict(p_obs, deterministic=True)
-                    actions[f'pursuer_{i}'] = action
-            else:
-                for i in range(n_pursuers):
-                    actions[f'pursuer_{i}'] = env.action_space[f'pursuer_{i}'].sample()
-            
-            # Evader actions
-            if evader_model is not None:
-                for i, e in enumerate(env.evaders):
-                    if e.role not in [EvaderRole.CAPTURED, EvaderRole.ESCAPED]:
-                        e_obs = env._get_evader_obs(i)
-                        action, _ = evader_model.predict(e_obs, deterministic=True)
-                        actions[f'evader_{i}'] = action
-                    else:
-                        actions[f'evader_{i}'] = np.zeros(2)
-            else:
-                for i in range(n_evaders):
-                    actions[f'evader_{i}'] = env.action_space[f'evader_{i}'].sample()
+            # Models act on their own team's observations; None = built-in heuristic
+            actions['pursuers'] = pursuer_model.act(obs['pursuers']) if pursuer_model is not None else None
+            actions['evaders'] = evader_model.act(obs['evaders']) if evader_model is not None else None
             
             # Step environment
             obs, reward, terminated, truncated, info = env.step(actions)
@@ -635,8 +619,10 @@ def main():
     
     args = parser.parse_args()
     
-    # Get config
-    config = get_default_multi_config()
+    from src.mappo import model_config
+    # Play the scenario the model was trained on (radar, radio, team sizes), if one is given
+    config = (model_config(args.pursuer_model) or model_config(args.evader_model)
+              or get_default_multi_config())
     config.arena.max_steps = args.max_steps
     
     run_visualization(

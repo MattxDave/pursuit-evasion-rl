@@ -1,7 +1,7 @@
 # Pursuit-Evasion RL - Docker Compose
 
 services:
-  train-robust:
+  train-pursuers:
     build:
       context: .
       dockerfile: Dockerfile
@@ -9,8 +9,9 @@ services:
       - ./models:/app/models
       - ./logs:/app/logs
     command: >
-      python train_robust.py
-      --timesteps 1000000
+      python train_multi.py
+      --mode pursuers
+      --preset quick
       --n-envs 8
 
   train-multi:

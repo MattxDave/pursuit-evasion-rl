@@ -15,7 +15,7 @@ What you see
 
 Usage:
     python live_simulation.py                                   # heuristic pursuers & evaders
-    python live_simulation.py --preset quick --pursuer-model models/<run>/best/pursuer_model.pt
+    python live_simulation.py --pursuer-model models/<run>/final/pursuer_model.pt
     python live_simulation.py --speed 2 --fullscreen
     MPLBACKEND=Agg python live_simulation.py --max-steps 100 --snapshot frame.png   # headless
 """
@@ -189,7 +189,19 @@ class LiveSimulation:
 
 
 def build_config(args) -> MultiAgentConfig:
-    config = get_quick_pursuer_training_config() if args.preset == "quick" else get_default_multi_config()
+    """
+    The scenario: the one the pursuer (else evader) model was trained on, when a model
+    is given and --preset is not; otherwise the preset. Flags passed on the command line
+    (--num-evaders, --sensing, --comms, ...) are applied on top.
+    """
+    from src.mappo import model_config
+    config = None
+    if args.preset is None:
+        config = model_config(args.pursuer_model) or model_config(args.evader_model)
+        if config is not None:
+            print("Scenario: the one the model was trained on")
+    if config is None:
+        config = get_quick_pursuer_training_config() if args.preset == "quick" else get_default_multi_config()
     if args.num_stations is not None:
         config.station.num_stations = args.num_stations
     if args.num_evaders is not None:
@@ -201,8 +213,8 @@ def build_config(args) -> MultiAgentConfig:
 
 def main():
     parser = argparse.ArgumentParser(description="Live multi-agent pursuit-evasion demo")
-    parser.add_argument('--preset', choices=['default', 'quick'], default='default',
-                        help="Scenario config; 'quick' matches the RL training preset")
+    parser.add_argument('--preset', choices=['default', 'quick'], default=None,
+                        help="Scenario (default: the one the model was trained on, else 'default')")
     parser.add_argument('--pursuer-model', type=str, default=None, help="MAPPO .pt model for pursuers (else heuristic)")
     parser.add_argument('--evader-model', type=str, default=None, help="MAPPO .pt model for evaders (else heuristic)")
     parser.add_argument('--speed', type=float, default=1.0, help="Playback speed multiplier")

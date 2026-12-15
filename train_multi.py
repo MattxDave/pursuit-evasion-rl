@@ -57,6 +57,10 @@ class Run:
                       f"actor obs {spec['obs_dim']} -> LSTM {settings.lstm_hidden if settings.use_lstm else 'off'} | "
                       f"critic state {spec['state_dim']} | team reward weight {t.team_reward_weight}")
 
+    def extra(self, trainer: MAPPOTrainer) -> dict:
+        """Stored in every saved model, so the simulators can replay the training scenario."""
+        return {"game_steps": trainer.game_steps, "config": self.config.to_dict()}
+
     def name(self) -> str:
         return f"{self.team[:-1]}_model"
 
@@ -64,7 +68,8 @@ class Run:
         t = self.config.training
         if trainer.game_steps >= self.next_save:
             self.next_save += t.save_freq
-            trainer.policy.save(self.model_dir / "checkpoints" / f"{self.name()}_{trainer.game_steps}.pt")
+            trainer.policy.save(self.model_dir / "checkpoints" / f"{self.name()}_{trainer.game_steps}.pt",
+                                extra=self.extra(trainer))
         if trainer.game_steps >= self.next_eval:
             self.next_eval += t.eval_freq
             r = evaluate(trainer.policy, self.config, self.team, self.eval_seeds)
@@ -79,16 +84,16 @@ class Run:
             if better:
                 self.best = r["team_reward"]
                 trainer.policy.save(self.model_dir / "best" / self.name(),
-                                    extra={"game_steps": trainer.game_steps, "eval": r})
+                                    extra={**self.extra(trainer), "eval": r})
 
     def learn(self, game_steps: int):
         self.trainer.learn(self.games, game_steps, on_update=self.on_update)
 
     def finish(self):
         path = self.trainer.policy.save(self.model_dir / "final" / self.name(),
-                                        extra={"game_steps": self.trainer.game_steps})
+                                        extra=self.extra(self.trainer))
         if self.best is None:  # never evaluated: the final model is the best we have
-            self.trainer.policy.save(self.model_dir / "best" / self.name())
+            self.trainer.policy.save(self.model_dir / "best" / self.name(), extra=self.extra(self.trainer))
         self.games.close()
         if self.trainer.writer:
             self.trainer.writer.close()

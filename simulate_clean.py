@@ -492,9 +492,8 @@ class CleanVisualizer:
             self.render(step, self.env.current_time)
             
             if save_video:
-                buf = self.fig.canvas.tostring_rgb()
-                ncols, nrows = self.fig.canvas.get_width_height()
-                frames.append(np.frombuffer(buf, dtype=np.uint8).reshape(nrows, ncols, 3))
+                self.fig.canvas.draw()
+                frames.append(np.asarray(self.fig.canvas.buffer_rgba())[..., :3].copy())
             
             time.sleep(render_delay)
             self.radar_angle = (self.radar_angle + 0.2) % (2 * np.pi)
@@ -536,7 +535,10 @@ def main():
     parser.add_argument('--save-video', type=str, help='Save to video file')
     args = parser.parse_args()
     
-    config = get_default_multi_config()
+    from src.mappo import model_config
+    # Play the scenario the model was trained on (radar, radio, team sizes), if one is given
+    config = (model_config(args.pursuer_model) or model_config(args.evader_model)
+              or get_default_multi_config())
     
     vis = CleanVisualizer(config, args.pursuer_model, args.evader_model, args.fullscreen)
     

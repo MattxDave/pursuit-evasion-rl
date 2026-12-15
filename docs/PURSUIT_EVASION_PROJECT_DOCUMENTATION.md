@@ -43,13 +43,12 @@ This file collects multiple project environments into one shared document, simil
 **Primary Contacts:** Add names here
 
 ### Summary
-This project contains reinforcement learning environments and simulators for single-agent and multi-agent pursuit-evasion experiments. The current focus is the multi-agent setting: guarded stations, coordinated pursuers, flocking evaders, self-play training, robust curriculum learning, simulation, validation, and Docker-based reproducibility.
+This project contains reinforcement learning environments and simulators for single-agent and multi-agent pursuit-evasion experiments. The current focus is the multi-agent setting: guarded stations, coordinated pursuers, flocking evaders, MAPPO training with memory, simulation, validation, and Docker-based reproducibility.
 
 ### Included Components
 - Core environment and agent logic in `src/`
 - Single-agent training via `train.py`
-- Multi-agent training via `train_multi.py`
-- Robust curriculum training via `train_robust.py`
+- Multi-agent training via `train_multi.py` (MAPPO with an LSTM actor)
 - Simulation and visualization via `simulate.py`, `simulate_multi.py`, `simulate_clean.py`, and `live_simulation.py`
 - Utility scripts in `tools/`
 - Validation script `test_logic.py`
@@ -75,7 +74,6 @@ pur/
 │   └── visualize_multi_run.py
 ├── train.py
 ├── train_multi.py
-├── train_robust.py
 ├── simulate.py
 ├── simulate_multi.py
 ├── simulate_clean.py
@@ -113,10 +111,6 @@ python train.py
 python train_multi.py --mode alternating --timesteps 1000000 --n-envs 12
 ```
 
-**Robust / curriculum training**
-```bash
-python train_robust.py --timesteps 1000000 --n-envs 8
-```
 
 #### 2. Simulation and Visualization
 **Standard simulation**
@@ -143,7 +137,7 @@ python simulate_clean.py --fullscreen \
 
 **Live simulation**
 ```bash
-python live_simulation.py --both rl
+python live_simulation.py --pursuer-model models/<run>/final/pursuer_model.pt
 ```
 
 **Visualization utilities**
@@ -159,13 +153,13 @@ python tools/check_multi_env.py
 ```
 
 #### 4. Docker Runtime Commands
-**Run robust training**
+**Run pursuer training**
 ```bash
 docker run --rm \
   -v "$PWD/models:/app/models" \
   -v "$PWD/logs:/app/logs" \
   pursuit-evasion-rl \
-  python train_robust.py --timesteps 1000000 --n-envs 8
+  python train_multi.py --mode pursuers --preset quick --n-envs 8
 ```
 
 **Run multi-agent training**
@@ -179,14 +173,13 @@ docker run --rm \
 
 **Docker Compose**
 ```bash
-docker compose up train-robust
+docker compose up train-pursuers
 docker compose run --rm test
 docker compose run --rm dev
 ```
 
 ### Notes
-- `train_multi.py` supports standard multi-agent self-play or side-specific workflows.
-- `train_robust.py` adds curriculum learning and domain randomization.
+- `train_multi.py` trains pursuers, evaders, or both in turns, with MAPPO.
 - `logs/` and `models/` are runtime outputs and should usually be excluded from shareable copies.
 - `test_logic.py` is the fastest sanity check before sharing or packaging.
 - Docker GUI simulation requires additional host display setup; training and tests are the cleanest containerized workflows.

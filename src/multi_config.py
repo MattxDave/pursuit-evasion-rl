@@ -260,7 +260,11 @@ class MultiAgentConfig:
                 data = yaml.safe_load(f)
         else:
             raise ValueError(f"Unsupported format: {path.suffix}")
-        
+        return cls.from_dict(data)
+    
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MultiAgentConfig":
+        """Inverse of to_dict()."""
         return cls(
             arena=ArenaConfig(**data.get("arena", {})),
             station=StationConfig(**data.get("station", {})),
