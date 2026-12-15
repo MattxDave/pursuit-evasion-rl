@@ -455,7 +455,7 @@ flowchart LR
 - **Shared actor with memory.** One network for the whole team, run by each agent on its own observation. After the MLP comes an LSTM; each agent keeps its own LSTM state through the game, so it can remember an evader that has left its radar or a radio report from a moment ago. The memory is cleared at the start of each game.
 - **Centralized critic.** The critic sees the agent's own observation plus the true state of the game (`TeamEnv.state`). Under radar-only sensing the actor may not know an evader is coming, but the critic does, so it can still judge whether the actor's move was good.
 - **Training on chunks.** The LSTM is trained on chunks of 16 consecutive steps per agent, starting from the memory the agent actually had at that point in the game.
-- **Value normalization** (running mean and variance of the returns), a clipped Huber value loss, layer normalization of the inputs, and 5 epochs per update.
+- **Value normalization** (running mean and variance of the returns), a clipped Huber value loss, layer normalization of the inputs, and 5 epochs of 16 minibatches per update. With 4 minibatches the policy learned too slowly (26 of 30 wins on the hard scenario instead of 30).
 - **Output.** `[mode, nudge]` as two categorical choices (5 modes, 5 nudge bins). Evaders and heuristic-mode pursuers get a Gaussian over their continuous actions instead.
 
 `TeamController` runs a saved model in the simulators: `reset()` at the start of a game, then `act(obs)` every step.
@@ -495,7 +495,7 @@ During **training**, actions are sampled, which is what produces exploration. Du
 | Total steps | 3,000,000 | 5,000,000 game steps | 1,500,000 game steps |
 | Parallel environments / games | 8 | 8 | 8 |
 | `n_steps` (per environment or game per rollout) | 2048 | 400 | 400 |
-| `batch_size` / `num_minibatches` | 256 | 4 minibatches | 4 minibatches |
+| `batch_size` / `num_minibatches` | 256 | 16 minibatches | 16 minibatches |
 | `n_epochs` | 10 | 5 | 5 |
 | `chunk_len` (LSTM training chunk) | | 16 | 16 |
 | `lstm_hidden` | | 64 | 64 |

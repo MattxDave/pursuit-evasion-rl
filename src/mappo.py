@@ -45,7 +45,7 @@ class MappoSettings:
     learning_rate: float = 5e-4
     n_steps: int = 400              # game steps per game per update
     n_epochs: int = 5
-    num_minibatches: int = 4
+    num_minibatches: int = 16
     chunk_len: int = 16             # LSTM is trained on chunks of this many steps
     gamma: float = 0.99
     gae_lambda: float = 0.95

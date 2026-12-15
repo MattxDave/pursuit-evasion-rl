@@ -94,11 +94,19 @@ python train_multi.py --mode alternating --timesteps 1000000
   `--team-reward-weight` (default 0.5, `training.team_reward_weight`).
 - `--no-lstm` trains a memoryless actor, for comparison.
 - MAPPO settings live in `TrainingConfig` (`src/multi_config.py`): rollout `n_steps` per game
-  (400), `n_epochs` (5), `num_minibatches` (4), LSTM training chunks `chunk_len` (16),
+  (400), `n_epochs` (5), `num_minibatches` (16), LSTM training chunks `chunk_len` (16),
   `lstm_hidden` (64), actor `policy_layers` (128, 128), critic `value_layers` (256, 256).
 - Captured evaders keep their slot until the game ends; they are masked out of the update.
 - On CPU the trainer uses one torch thread and one worker process per game. Use as many
   games as you have cores.
+- Hard scenario (15 m radar, 5 evaders, radio; 1.5M game steps, seed 0, same 30 games as
+  the earlier radio comparison), final models:
+
+  | Pursuers | Wins | Stations lost | Wins, 0.5 s delay + 20% loss | Wins, every report lost |
+  | --- | --- | --- | --- | --- |
+  | Old SB3 shared policy | 30 / 30 | 0 | 28 / 30 | 24 / 30 (4 lost) |
+  | MAPPO + LSTM | 30 / 30 | 0 | 30 / 30 | 27 / 30 (1 lost) |
+
 - Run `python tools/action_histogram.py --run models/<run>` after training to check that the
   policy has not collapsed into parking on its station.
 

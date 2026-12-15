@@ -182,7 +182,7 @@ class TrainingConfig:
     # MAPPO (src/mappo.py): every agent of a team runs one shared LSTM policy on its own
     # observation; during training a centralized critic sees the whole game.
     n_steps: int = 400                      # game steps per game per update
-    num_minibatches: int = 4
+    num_minibatches: int = 16
     n_epochs: int = 5
     chunk_len: int = 16                     # the LSTM is trained on chunks of this many steps
     gamma: float = 0.99
