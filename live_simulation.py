@@ -15,7 +15,7 @@ What you see
 
 Usage:
     python live_simulation.py                                   # heuristic pursuers & evaders
-    python live_simulation.py --preset quick --pursuer-model models/<run>/best/best_model.zip
+    python live_simulation.py --preset quick --pursuer-model models/<run>/best/pursuer_model.pt
     python live_simulation.py --speed 2 --fullscreen
     MPLBACKEND=Agg python live_simulation.py --max-steps 100 --snapshot frame.png   # headless
 """
@@ -35,6 +35,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.multi_config import (
+    add_comms_args,
+    apply_comms_args,
     MultiAgentConfig,
     get_default_multi_config,
     get_quick_pursuer_training_config,
@@ -49,8 +51,8 @@ def load_model(path: Optional[str], label: str):
     if not Path(path).exists():
         print(f"WARNING: {label} model not found at {path}; using heuristic {label}s")
         return None
-    from stable_baselines3 import PPO
-    model = PPO.load(path, device="cpu")
+    from src.mappo import load_team_controller
+    model = load_team_controller(path)
     print(f"Loaded {label} model: {path}")
     return model
 
@@ -67,7 +69,8 @@ class LiveSimulation:
     """Window + loop around TacticalRenderer."""
 
     def __init__(self, config: MultiAgentConfig, pursuer_model=None, evader_model=None,
-                 speed: float = 1.0, fullscreen: bool = False, seed: Optional[int] = None):
+                 speed: float = 1.0, fullscreen: bool = False, seed: Optional[int] = None,
+                 comms_overlay: bool = False):
         self.config = config
         self.pursuer_model = pursuer_model
         self.evader_model = evader_model
@@ -76,7 +79,10 @@ class LiveSimulation:
 
         self.env = MultiAgentPursuitEnv(config)
         self.obs, _ = self.env.reset(seed=seed)
-        self.renderer = TacticalRenderer(self.env)
+        for model in (pursuer_model, evader_model):
+            if model is not None:
+                model.reset()  # clear each agent's LSTM memory
+        self.renderer = TacticalRenderer(self.env, comms_overlay=comms_overlay)
 
         self.done = False
         self.terminated = False
@@ -102,16 +108,23 @@ class LiveSimulation:
                 self.fig.canvas.manager.full_screen_toggle()
             except Exception:
                 pass
+        # C toggles the radio overlay (matplotlib binds it to "back" by default)
+        plt.rcParams['keymap.back'] = [k for k in plt.rcParams['keymap.back'] if k != 'c']
+        self.fig.canvas.mpl_connect('key_press_event', self._on_key)
+
+    def _on_key(self, event):
+        if event.key in ('c', 'C'):
+            self.renderer.set_comms_overlay(not self.renderer.comms_overlay)
+            print(f"Radio overlay {'on' if self.renderer.comms_overlay else 'off'}")
 
     # ------------------------------------------------------------------ loop
     def step(self):
         pursuer_actions = evader_actions = None
+        # MAPPO models: each agent runs the shared network on its own observation
         if self.pursuer_model is not None:
-            a, _ = self.pursuer_model.predict(self.obs['pursuers'].flatten(), deterministic=True)
-            pursuer_actions = np.asarray(a).reshape(self.env.num_pursuers, 2)
+            pursuer_actions = self.pursuer_model.act(self.obs['pursuers'])
         if self.evader_model is not None:
-            a, _ = self.evader_model.predict(self.obs['evaders'].flatten(), deterministic=True)
-            evader_actions = np.asarray(a).reshape(self.env.num_evaders, 3)
+            evader_actions = self.evader_model.act(self.obs['evaders'])
 
         self.obs, rewards, terminated, truncated, info = self.env.step(
             {'pursuers': pursuer_actions, 'evaders': evader_actions})
@@ -183,15 +196,15 @@ def build_config(args) -> MultiAgentConfig:
         config.evader.num_evaders = args.num_evaders
     if args.arena_radius is not None:
         config.arena.radius = args.arena_radius
-    return config
+    return apply_comms_args(config, args)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Live multi-agent pursuit-evasion demo")
     parser.add_argument('--preset', choices=['default', 'quick'], default='default',
                         help="Scenario config; 'quick' matches the RL training preset")
-    parser.add_argument('--pursuer-model', type=str, default=None, help="PPO .zip for pursuers (else heuristic)")
-    parser.add_argument('--evader-model', type=str, default=None, help="PPO .zip for evaders (else heuristic)")
+    parser.add_argument('--pursuer-model', type=str, default=None, help="MAPPO .pt model for pursuers (else heuristic)")
+    parser.add_argument('--evader-model', type=str, default=None, help="MAPPO .pt model for evaders (else heuristic)")
     parser.add_argument('--speed', type=float, default=1.0, help="Playback speed multiplier")
     parser.add_argument('--fullscreen', action='store_true')
     parser.add_argument('--seed', type=int, default=None)
@@ -200,6 +213,8 @@ def main():
     parser.add_argument('--num-stations', type=int, default=None)
     parser.add_argument('--num-evaders', type=int, default=None)
     parser.add_argument('--arena-radius', type=float, default=None)
+    parser.add_argument('--comms-overlay', action='store_true', help="Draw pursuer radio traffic (C toggles)")
+    add_comms_args(parser)
     args = parser.parse_args()
 
     config = build_config(args)
@@ -208,6 +223,7 @@ def main():
         pursuer_model=load_model(args.pursuer_model, "pursuer"),
         evader_model=load_model(args.evader_model, "evader"),
         speed=args.speed, fullscreen=args.fullscreen, seed=args.seed,
+        comms_overlay=args.comms_overlay,
     )
     try:
         sim.run(max_steps=args.max_steps, snapshot=args.snapshot)

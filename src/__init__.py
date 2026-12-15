@@ -20,11 +20,7 @@ from .multi_agents import (
     PursuerState,
     EvaderRole,
 )
-from .multi_environment import (
-    MultiAgentPursuitEnv,
-    PursuerTrainingEnv,
-    EvaderTrainingEnv,
-)
+from .multi_environment import MultiAgentPursuitEnv
 
 __all__ = [
     # Single-agent
@@ -45,6 +41,4 @@ __all__ = [
     "PursuerState",
     "EvaderRole",
     "MultiAgentPursuitEnv",
-    "PursuerTrainingEnv",
-    "EvaderTrainingEnv",
 ]

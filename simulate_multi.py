@@ -8,7 +8,7 @@ Visuals only: nothing here changes agent behaviour.
 
 Usage:
     python simulate_multi.py                                    # one heuristic episode, rendered
-    python simulate_multi.py --preset quick --pursuer-model models/<run>/best/best_model.zip
+    python simulate_multi.py --preset quick --pursuer-model models/<run>/best/pursuer_model.pt
     python simulate_multi.py --episodes 10 --no-render          # batch stats only
     python simulate_multi.py --save-video demo.gif              # record (GIF needs nothing extra)
     python simulate_multi.py --save-video demo.mp4              # MP4 if ffmpeg is on PATH, else falls back to GIF
@@ -31,6 +31,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src.multi_config import (
+    add_comms_args,
+    apply_comms_args,
     MultiAgentConfig,
     get_default_multi_config,
     get_quick_pursuer_training_config,
@@ -45,8 +47,8 @@ def _load_model(path: Optional[str], label: str):
     if not Path(path).exists():
         print(f"WARNING: {label} model not found at {path}; using heuristic {label}s")
         return None
-    from stable_baselines3 import PPO
-    model = PPO.load(path, device="cpu")
+    from src.mappo import load_team_controller
+    model = load_team_controller(path)
     print(f"Loaded {label} model: {path}")
     return model
 
@@ -69,8 +71,10 @@ class EliteMultiAgentSimulator:
         evader_model_path: Optional[str] = None,
         fullscreen: bool = False,
         record_video: bool = False,
+        comms_overlay: bool = False,
     ):
         self.config = config
+        self.comms_overlay = comms_overlay
         self.vcfg = VisualConfig()
         self.record_video = record_video
         self.fullscreen = fullscreen
@@ -132,8 +136,11 @@ class EliteMultiAgentSimulator:
         max_steps: Optional[int] = None,
     ) -> Dict[str, Any]:
         obs, _ = self.env.reset(seed=seed)
+        for model in (self.pursuer_model, self.evader_model):
+            if model is not None:
+                model.reset()  # clear each agent's LSTM memory
         if self.renderer is None:
-            self.renderer = TacticalRenderer(self.env)
+            self.renderer = TacticalRenderer(self.env, comms_overlay=self.comms_overlay)
         else:
             self.renderer.reset_episode()
 
@@ -147,12 +154,11 @@ class EliteMultiAgentSimulator:
 
         while not done and (max_steps is None or stats['steps'] < max_steps):
             pursuer_actions = evader_actions = None
+            # MAPPO models: each agent runs the shared network on its own observation
             if self.pursuer_model is not None:
-                a, _ = self.pursuer_model.predict(obs['pursuers'].flatten(), deterministic=True)
-                pursuer_actions = np.asarray(a).reshape(self.env.num_pursuers, 2)
+                pursuer_actions = self.pursuer_model.act(obs['pursuers'])
             if self.evader_model is not None:
-                a, _ = self.evader_model.predict(obs['evaders'].flatten(), deterministic=True)
-                evader_actions = np.asarray(a).reshape(self.env.num_evaders, 3)
+                evader_actions = self.evader_model.act(obs['evaders'])
 
             obs, rewards, terminated, truncated, info = self.env.step(
                 {'pursuers': pursuer_actions, 'evaders': evader_actions})
@@ -258,15 +264,15 @@ def build_config(args) -> MultiAgentConfig:
         config.evader.num_evaders = args.num_evaders
     if args.arena_radius is not None:
         config.arena.radius = args.arena_radius
-    return config
+    return apply_comms_args(config, args)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Multi-agent pursuit simulation, batch evaluation and recording")
     parser.add_argument("--preset", choices=["default", "quick"], default="default",
                         help="Scenario config; 'quick' matches the RL training preset")
-    parser.add_argument("--pursuer-model", type=str, default=None, help="PPO .zip for pursuers (else heuristic)")
-    parser.add_argument("--evader-model", type=str, default=None, help="PPO .zip for evaders (else heuristic)")
+    parser.add_argument("--pursuer-model", type=str, default=None, help="MAPPO .pt model for pursuers (else heuristic)")
+    parser.add_argument("--evader-model", type=str, default=None, help="MAPPO .pt model for evaders (else heuristic)")
     parser.add_argument("--episodes", type=int, default=1)
     parser.add_argument("--no-render", action="store_true", help="Disable rendering (batch evaluation)")
     parser.add_argument("--save-video", type=str, default=None, help="Record the episode to .gif or .mp4")
@@ -278,6 +284,8 @@ def main():
     parser.add_argument("--num-stations", type=int, default=None)
     parser.add_argument("--num-evaders", type=int, default=None)
     parser.add_argument("--arena-radius", type=float, default=None)
+    parser.add_argument("--comms-overlay", action="store_true", help="Draw pursuer radio traffic")
+    add_comms_args(parser)
     args = parser.parse_args()
 
     config = build_config(args)
@@ -287,6 +295,7 @@ def main():
         evader_model_path=args.evader_model,
         fullscreen=args.fullscreen,
         record_video=args.save_video is not None,
+        comms_overlay=args.comms_overlay,
     )
     try:
         if args.episodes == 1:

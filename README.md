@@ -54,19 +54,97 @@ pip install -r requirements.txt
 
 ## Common Workflows
 
-### Multi-Agent Training
+### Multi-Agent Training (MAPPO with memory)
+
+`train_multi.py` trains a team with **MAPPO** (`src/mappo.py`, `src/team_env.py`):
+
+- **Actor, shared by every agent of the team.** Each pursuer runs the same network on its own
+  observation (28 numbers, 34 with the radio): an MLP, then an **LSTM**, then one
+  `[mode, nudge]` choice. Every pursuer keeps its own LSTM memory, so it can keep chasing an
+  evader that has just left its radar, or act on a radio report it heard a moment ago. The
+  network works with any team size.
+- **Centralized critic, training only.** The critic sees the pursuer's own observation plus
+  the true state of the whole game (every pursuer, evader and station, and the clock). It
+  judges each move knowing where the evaders really are, which gives the actor a cleaner
+  learning signal under radar-only sensing. The trained pursuers still act only on what
+  their own radar and radio give them.
 
 ```bash
-# Shortest reasonable pursuer run (RL-chosen modes, ~1.5M steps, ~12 min on an M2 Pro)
-python train_multi.py --mode pursuers --preset quick --name mode_rl_v1
+# Shortest reasonable pursuer run (~1.5M game steps)
+python train_multi.py --mode pursuers --preset quick --name mappo_v1 --seed 0
 
-# Longer runs / self-play
-python train_multi.py --mode alternating --timesteps 1000000 --n-envs 12
-python train_robust.py --timesteps 1000000 --n-envs 8
+# Hard scenario: 15 m radar, 5 evaders, radio on
+python train_multi.py --mode pursuers --preset quick --sensing radar --comms \
+    --radar-range 15 --num-evaders 5 --seed 0 --n-envs 4
+
+# Evaders, or both teams in alternating phases (each against the other's heuristic)
+python train_multi.py --mode evaders --team-reward-weight 0.3
+python train_multi.py --mode alternating --timesteps 1000000
 ```
+
+- Models are single `.pt` files: `models/<run>/best/pursuer_model.pt` (best evaluation),
+  `final/pursuer_model.pt` and `checkpoints/pursuer_model_<steps>.pt`. Load one in your own
+  code with `TeamController(load_policy(path))`; call `reset()` at the start of each game
+  and `act(obs["pursuers"])` every step.
+- Older Stable-Baselines3 `.zip` models (the team policy and the SB3 shared policy) are no
+  longer supported and are refused with a message; retrain to get a `.pt` model.
+- `--timesteps` counts game steps over all parallel games (`--n-envs`).
+- `--seed N` seeds the networks and every training game (game i gets N + i).
+- Each agent's reward is `(1 - w) * own + w * team mean`, with `w` from
+  `--team-reward-weight` (default 0.5, `training.team_reward_weight`).
+- `--no-lstm` trains a memoryless actor, for comparison.
+- MAPPO settings live in `TrainingConfig` (`src/multi_config.py`): rollout `n_steps` per game
+  (400), `n_epochs` (5), `num_minibatches` (16), LSTM training chunks `chunk_len` (16),
+  `lstm_hidden` (64), actor `policy_layers` (128, 128), critic `value_layers` (256, 256).
+- Captured evaders keep their slot until the game ends; they are masked out of the update.
+- On CPU the trainer uses one torch thread and one worker process per game. Use as many
+  games as you have cores.
+- Hard scenario (15 m radar, 5 evaders, radio; 1.5M game steps, seed 0, same 30 games as
+  the earlier radio comparison), final models:
+
+  | Pursuers | Wins | Stations lost | Wins, 0.5 s delay + 20% loss | Wins, every report lost |
+  | --- | --- | --- | --- | --- |
+  | Old SB3 shared policy | 30 / 30 | 0 | 28 / 30 | 24 / 30 (4 lost) |
+  | MAPPO + LSTM | 30 / 30 | 0 | 30 / 30 | 27 / 30 (1 lost) |
+
+- Run `python tools/action_histogram.py --run models/<run>` after training to check that the
+  policy has not collapsed into parking on its station.
 
 CLI overrides such as `--arena-radius` only apply when passed; otherwise the
 tuned values in `src/multi_config.py` are used.
+
+#### Radio between pursuers (`src/comms.py`)
+
+Agents talk through `SimPubSub`, a publish/subscribe broker that runs on the game
+clock (a synchronous version of K. Mbale's asyncio `AsyncPubSub`, with the same
+topics, time-to-live and retained messages). A threat report published at time t
+is readable from t + delay until t + delay + ttl, only within the sender's radio
+range, and can be lost at random using a seeded generator, so a seed always
+replays the same messages.
+
+| Setting (`config.comms`) | CLI | Default | Effect |
+| --- | --- | --- | --- |
+| `sensing` | `--sensing full\|radar` | `full` | `full`: pursuers see every evader (the original game). `radar`: a pursuer only knows evaders on its own radar (kept 2 s after losing sight) plus radio reports |
+| `enabled` | `--comms` | off | Pursuers read their inbox, report their radar contacts every step, and get 6 more inputs (28 to 34): for each evader slot, whether it came from the radio and how old it is |
+| `threat_delay` | `--comms-delay` | 0.2 s | Time from publish to readable |
+| `threat_ttl` | | 1.0 s | How long a report stays readable |
+| `drop_prob` | `--comms-loss` | 0 | Chance each receiver loses a report |
+
+With the defaults, games play out exactly as before the radio existed. Radar-only
+sensing changes the RL observation, the chase decode, claim arbitration and the
+heuristic `decide_action()`. Movement still steers towards the chased evader's true
+position, so the limited sight applies to who to chase, not how.
+
+```bash
+python train_multi.py --mode pursuers --preset quick --sensing radar --comms --seed 0
+python simulate_multi.py --preset quick --seed 3 --sensing radar --comms --comms-overlay --save-video radio.gif
+```
+
+`--comms-overlay` (and `C` in the live view) draws reports in flight as dashed lines,
+a ring when a report tells a pursuer about an evader its own radar is not showing, and
+a grey dot where a report expired unread. `info['comms_stats']` holds the episode's
+counts every step; `info['comms']` lists the step's events once the overlay (or
+`env.bus.record_events = True`) asks for them.
 
 ### Simulation
 
@@ -83,7 +161,7 @@ redirects and station attack/loss. Pass `auto_frame=False` to `TacticalRenderer`
 python live_simulation.py --speed 1.5 --fullscreen
 
 # Live demo with a trained pursuer policy, on the scenario it was trained on
-python live_simulation.py --preset quick --pursuer-model models/<run>/best/best_model.zip
+python live_simulation.py --preset quick --pursuer-model models/<run>/best/pursuer_model.pt
 
 # Record a backup clip (GIF needs nothing extra; MP4 needs ffmpeg on PATH)
 python simulate_multi.py --preset quick --seed 3 --save-video demo.gif

@@ -197,6 +197,10 @@ class SmartPursuer:
     # Communication
     comm_range: float = 30.0
     received_messages: List[Dict[str, Any]] = field(default_factory=list)
+    # Broker link (src/comms.RadioLink), set by the environment. None = legacy direct delivery.
+    radio: Optional[Any] = None
+    # Freshest radio report per evader id (src/comms.Message), kept until it expires
+    radio_reports: Dict[int, Any] = field(default_factory=dict)
     
     # Battery
     battery: float = 100.0
@@ -277,32 +281,61 @@ class SmartPursuer:
         self,
         contact: RadarContact,
         pursuers: List['SmartPursuer'],
+        now: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Broadcast detected threat to nearby pursuers.
+        Broadcast a detected threat to nearby pursuers.
         
-        Returns messages sent.
+        With a radio link (set by the environment) the report goes through the
+        broker, with its delay, expiry and range. Without one it is appended to
+        each in-range pursuer's received_messages straight away (legacy path).
+        Returns the messages sent.
         """
-        messages = []
+        msg = {
+            'type': 'threat_detected',
+            'sender': self.pursuer_id,
+            'evader_id': contact.evader_id,
+            'position': contact.position.copy(),
+            'velocity': contact.velocity.copy(),
+            'distance': contact.distance,
+            'seen_at': contact.time_detected,
+        }
+        if self.radio is not None:
+            t = contact.time_detected if now is None else now
+            self.radio.send(msg, t, self.position)
+            return [msg]
         
+        messages = []
         for other in pursuers:
             if other.pursuer_id == self.pursuer_id:
                 continue
             
             dist = np.linalg.norm(other.position - self.position)
             if dist <= self.comm_range:
-                msg = {
-                    'type': 'threat_detected',
-                    'sender': self.pursuer_id,
-                    'evader_id': contact.evader_id,
-                    'position': contact.position.copy(),
-                    'velocity': contact.velocity.copy(),
-                    'distance': contact.distance,
-                }
-                other.received_messages.append(msg)
+                other.received_messages.append(
+                    {**msg, 'position': msg['position'].copy(), 'velocity': msg['velocity'].copy()})
                 messages.append(msg)
         
         return messages
+    
+    def read_radio(self, now: float) -> int:
+        """
+        Read the inbox: keep the freshest report per evader (by when the sender
+        saw it) and forget reports that have expired. Returns reports read.
+        """
+        if self.radio is None:
+            return 0
+        msgs = self.radio.receive(now, self.position)
+        for m in msgs:
+            if m.payload.get('type') != 'threat_detected':
+                continue
+            eid = int(m.payload['evader_id'])
+            old = self.radio_reports.get(eid)
+            if old is None or m.payload['seen_at'] >= old.payload['seen_at']:
+                self.radio_reports[eid] = m
+        for eid in [eid for eid, m in self.radio_reports.items() if m.is_expired(now)]:
+            del self.radio_reports[eid]
+        return len(msgs)
     
     def decide_action(
         self,
@@ -310,6 +343,7 @@ class SmartPursuer:
         evaders: List['SmartEvader'],
         pursuers: List['SmartPursuer'],
         current_time: float,
+        known_evaders: Optional[List[Any]] = None,
     ) -> Tuple[str, Optional[int]]:
         """
         Decide what action to take based on current state and information.
@@ -320,6 +354,11 @@ class SmartPursuer:
         - One pursuer always stays near the station unless overwhelming threat
         - Pre-emptive move toward evaders heading toward our station
         - HUNT MODE: when pursuers outnumber evaders, all converge to hunt
+        
+        known_evaders: radar-only sensing (comms.sensing == "radar"). Targets and
+        threat scores use these believed positions instead of the true ones; the
+        number of evaders still free is public (captures are announced), so the
+        hunt-mode counts still use the true list.
         
         Returns:
             (action_type, target_id)
@@ -342,6 +381,9 @@ class SmartPursuer:
         # Get active evaders and pursuers
         active_evaders = [e for e in evaders if not e.is_captured and not e.is_at_goal]
         active_pursuers = [p for p in pursuers if p.battery > 5.0]
+        num_active_evaders = len(active_evaders)
+        if known_evaders is not None:
+            active_evaders = [e for e in known_evaders if not e.is_captured and not e.is_at_goal]
         
         if not active_evaders:
             if my_station.is_at_station(self.position, tolerance=5.0):
@@ -356,7 +398,6 @@ class SmartPursuer:
         # === HUNT MODE ===
         # When pursuers significantly outnumber evaders, ALL pursuers converge
         # to eliminate the remaining evaders (stations are safe with few threats)
-        num_active_evaders = len(active_evaders)
         num_active_pursuers = len(active_pursuers)
         
         if num_active_evaders <= 1 and num_active_pursuers >= 3:
@@ -650,6 +691,7 @@ class SmartPursuer:
         self.target_evader_id = None
         self.radar_contacts.clear()
         self.received_messages.clear()
+        self.radio_reports.clear()
         self.actual_speed = 0.0
 
     @property
@@ -698,6 +740,8 @@ class SmartEvader:
     # Communication
     comm_range: float = 15.0
     received_messages: List[Dict[str, Any]] = field(default_factory=list)
+    # Broker link (src/comms.RadioLink), set by the environment. None = legacy direct delivery.
+    radio: Optional[Any] = None
     
     # Role and state - all evaders are equal attackers
     role: EvaderRole = EvaderRole.FOLLOWER  # Will be set to LEADER (attacker mode)
@@ -728,8 +772,12 @@ class SmartEvader:
         message_type: str,
         data: Dict[str, Any],
         flock: List['SmartEvader'],
+        now: float = 0.0,
     ):
-        """Broadcast message to flock members in range."""
+        """Broadcast message to flock members in range (through the broker when linked)."""
+        if self.radio is not None:
+            self.radio.send({'type': message_type, 'sender': self.evader_id, **data}, now, self.position)
+            return
         for other in flock:
             if other.evader_id == self.evader_id:
                 continue
@@ -745,7 +793,7 @@ class SmartEvader:
                 }
                 other.received_messages.append(msg)
     
-    def share_threat_info(self, flock: List['SmartEvader']):
+    def share_threat_info(self, flock: List['SmartEvader'], now: float = 0.0):
         """Share detected pursuer positions with nearby flock members."""
         if not self.detected_pursuers:
             return
@@ -758,10 +806,13 @@ class SmartEvader:
                 'sender_pos': self.position.tolist(),
             },
             flock=flock,
+            now=now,
         )
     
-    def process_flock_messages(self):
+    def process_flock_messages(self, now: float = 0.0):
         """Process messages from flock mates to update threat awareness."""
+        if self.radio is not None:
+            self.received_messages.extend(m.payload for m in self.radio.receive(now, self.position))
         for msg in self.received_messages:
             if msg['type'] == 'threat':
                 # Add shared threat info to our detected pursuers

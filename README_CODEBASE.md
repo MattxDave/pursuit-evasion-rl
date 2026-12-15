@@ -60,7 +60,7 @@ This makes learning much faster and more stable than learning raw steering, beca
 | **Action** | The numbers the agent sends back (for example a mode and a heading nudge). |
 | **Reward** | A score given each step. Positive for good outcomes, negative for bad ones. Training tries to maximise the total. |
 | **Policy** | The learned function that maps an observation to an action. Here it is a small neural network. |
-| **PPO** | Proximal Policy Optimization, the RL algorithm used everywhere in this repo. |
+| **PPO** | Proximal Policy Optimization, the RL algorithm used everywhere in this repo. Game 2 uses its multi-agent form, **MAPPO**. |
 | **Reward shaping** | Small per-step rewards (such as "you got closer to the target") that guide learning before the big end-of-episode rewards arrive. |
 | **Heuristic** | Hand-written rule-based behaviour, used for whichever side is not being trained. |
 | **Curriculum** | Starting training on easy scenarios and making them harder over time. |
@@ -75,7 +75,8 @@ This makes learning much faster and more stable than learning raw steering, beca
 |---|---|---|
 | **Python 3** | Everything | Standard language for RL research. |
 | **Gymnasium** | Base class and interface for the environments (`reset`, `step`, observation and action spaces) | It is the standard environment API, so any RL library can train on these environments. |
-| **Stable-Baselines3** | The PPO implementation, parallel environments, checkpoint and evaluation callbacks | A reliable, well-tested PPO, so the project does not have to implement the algorithm itself. It brings **PyTorch** with it for the neural networks. |
+| **Stable-Baselines3** | PPO for Game 1 (`train.py`, `train_robust.py`) | A reliable, well-tested PPO for the single-agent game. |
+| **PyTorch** | Neural networks; Game 2's MAPPO trainer (`src/mappo.py`) is written directly in it | MAPPO's centralized critic and LSTM actor do not fit Stable-Baselines3's single-agent PPO. |
 | **NumPy** | All vector maths: positions, velocities, distances | Fast array arithmetic. |
 | **Matplotlib** | All drawing: live views, recordings, plots | Works everywhere, including headless (no screen) for recordings and tests. |
 | **TensorBoard** | Training curves written during training | Lets you watch reward and loss while a run is in progress. |
@@ -102,7 +103,10 @@ pur/
 │   ├── environment.py            Game 1 environment (PursuitEnv)
 │   ├── multi_config.py           Settings for Game 2
 │   ├── multi_agents.py           Station, SmartPursuer, SmartEvader, FlockController
-│   ├── multi_environment.py      Game 2 environment and training wrappers
+│   ├── multi_environment.py      Game 2 environment
+│   ├── team_env.py               One team's view of Game 2 for training (actor obs, critic state)
+│   ├── mappo.py                  MAPPO trainer: shared LSTM actor, centralized critic
+│   ├── comms.py                  Simulated radio (publish/subscribe on the game clock)
 │   ├── tactical_viz.py           Shared renderer for the Game 2 viewers
 │   ├── debug_episode.py          Prints a detailed trace of one Game 2 episode
 │   └── __init__.py               Re-exports the main classes
@@ -296,14 +300,16 @@ In `heuristic` mode the pursuer action is instead two continuous numbers, `[thro
 
 **Evader action: 3 continuous numbers.** Throttle (never below 60% speed), a heading adjustment of up to ±0.5 rad, and a "scatter" signal. A scatter signal above 0.5 makes the evader steer for the best opening instead of holding formation.
 
-### One team, one policy
+### One team, one shared policy (MAPPO)
 
-Stable-Baselines3 trains a single agent, so two wrapper classes present each team as one agent:
+`src/team_env.py` presents one team of a game to the trainer (`TeamEnv`). The other team plays its heuristic. For every agent of the team it returns:
 
-- `PursuerTrainingEnv`: observation is all 4 pursuers' observations joined (112 numbers), action is all 4 pursuers' choices (8 numbers), reward is the sum of pursuer rewards. Evaders use the heuristic.
-- `EvaderTrainingEnv`: observation is 120 numbers, action is 9, reward is the sum of evader rewards. Pursuers use the heuristic.
+- `obs`: the agent's own observation (28 numbers for a pursuer, 34 with the radio; 40 for an evader). This is all the actor sees.
+- `state`: the agent's own observation plus the true state of the whole game, centred on that agent: the clock, its own position, and every pursuer, evader and station (`global_state()`). Only the critic sees this, and only during training.
+- `active`: false for an evader that has been captured. Its slot stays until the game ends, with zero observation and zero reward, and it is left out of the update.
+- a per-agent reward, `(1 - w) * own + w * team mean`, with `w = training.team_reward_weight` (0.5).
 
-So one neural network controls the whole team at once.
+Every agent runs the same network on its own observation, so the network works with any team size.
 
 ### Rewards
 
@@ -405,7 +411,7 @@ One dataclass per concern: `ArenaConfig`, `StationConfig`, `PursuerConfig`, `Eva
 
 ### `multi_environment.py`: the Game 2 environment
 
-`MultiAgentPursuitEnv` ties everything together: it creates stations and agents, builds observations, decodes policy actions, runs claim arbitration, checks captures, and computes rewards. It also contains an older built-in `render()` and the two wrappers `PursuerTrainingEnv` and `EvaderTrainingEnv` described above.
+`MultiAgentPursuitEnv` ties everything together: it creates stations and agents, builds observations, decodes policy actions, runs claim arbitration, checks captures, and computes rewards. It also contains an older built-in `render()`. Training goes through `TeamEnv` (§6).
 
 ### `tactical_viz.py`: the shared renderer
 
@@ -421,7 +427,7 @@ Runs one Game 2 episode with heuristics on both sides and prints positions, dist
 
 ### The method: PPO
 
-Every training script uses **PPO (Proximal Policy Optimization)** from Stable-Baselines3. No other algorithm is in the repo. PPO is an **on-policy actor-critic** method:
+Every training script uses **PPO (Proximal Policy Optimization)**: Stable-Baselines3's for Game 1, and its multi-agent form MAPPO (`src/mappo.py`, see below) for Game 2. PPO is an **on-policy actor-critic** method:
 
 - **Actor-critic** means two things are learned together. The *actor* (the policy) chooses actions. The *critic* (the value function) estimates how much total reward to expect from the current situation.
 - **On-policy** means it learns only from experience gathered by the current version of the policy, then throws that experience away.
@@ -436,9 +442,27 @@ One training iteration works like this:
 
 PPO was chosen because it is stable, handles both continuous and discrete actions (this project uses both), and runs well on many parallel CPU environments.
 
-### The policy network
+### Game 2: MAPPO with memory
 
-The policy is Stable-Baselines3's `MlpPolicy`: a **multi-layer perceptron**, meaning plain fully connected layers. There are no convolutional or recurrent layers, so the policy has no memory; it decides from the current observation alone.
+Game 2 (`train_multi.py`) follows the MAPPO recipe of Yu et al. (2022), "The Surprising Effectiveness of PPO in Cooperative Multi-Agent Games":
+
+```mermaid
+flowchart LR
+    obs[Own observation] --> mlp[MLP 128-128] --> lstm[LSTM 64] --> act["[mode, nudge]"]
+    st[Own observation + true game state] --> cmlp[Critic MLP 256-256] --> val[Value]
+```
+
+- **Shared actor with memory.** One network for the whole team, run by each agent on its own observation. After the MLP comes an LSTM; each agent keeps its own LSTM state through the game, so it can remember an evader that has left its radar or a radio report from a moment ago. The memory is cleared at the start of each game.
+- **Centralized critic.** The critic sees the agent's own observation plus the true state of the game (`TeamEnv.state`). Under radar-only sensing the actor may not know an evader is coming, but the critic does, so it can still judge whether the actor's move was good.
+- **Training on chunks.** The LSTM is trained on chunks of 16 consecutive steps per agent, starting from the memory the agent actually had at that point in the game.
+- **Value normalization** (running mean and variance of the returns), a clipped Huber value loss, layer normalization of the inputs, and 5 epochs of 16 minibatches per update. With 4 minibatches the policy learned too slowly (26 of 30 wins on the hard scenario instead of 30).
+- **Output.** `[mode, nudge]` as two categorical choices (5 modes, 5 nudge bins). Evaders and heuristic-mode pursuers get a Gaussian over their continuous actions instead.
+
+`TeamController` runs a saved model in the simulators: `reset()` at the start of a game, then `act(obs)` every step.
+
+### Game 1 policy network
+
+The Game 1 policy is Stable-Baselines3's `MlpPolicy`: a **multi-layer perceptron**, meaning plain fully connected layers. There are no convolutional or recurrent layers, so the policy has no memory; it decides from the current observation alone.
 
 The actor and the critic are **two separate networks** that share nothing but the input. Hidden layers use the **tanh** activation (the Stable-Baselines3 default; the code does not override it).
 
@@ -456,35 +480,32 @@ Sizes as actually built by the code:
 |---|---|---|---|---|
 | Game 1 pursuer (`default`, `fast`) | 9 | 128 → 128 | 2 continuous values | about 36,000 |
 | Game 1 pursuer (`full`) | 9 | 256 → 256 | 2 continuous values | about 137,000 |
-| Game 2 pursuers (`quick` preset) | 112 | 128 → 128 | 40 logits | 67,241 |
-| Game 2 pursuers (`default` preset) | 112 | 256 → 256 → 128 | 40 logits | about 260,000 |
-| Game 2 evaders (`default` preset) | 120 | 256 → 256 → 128 | 9 continuous values | 260,627 |
 
 How the output becomes an action depends on the action type:
 
-- **Discrete (Game 2 pursuers in `rl` mode).** The 40 outputs are 8 groups of 5 scores, one group per decision: a mode and a nudge for each of the 4 pursuers. Each group is turned into probabilities and one option is sampled.
-- **Continuous (Game 1, Game 2 evaders, and pursuers in `heuristic` mode).** The outputs are the means of a Gaussian (bell-curve) distribution per action value. The spread is a separate learned number per action, not dependent on the observation. Actions are sampled from that distribution and clipped to the allowed range.
+- **Continuous (Game 1).** The outputs are the means of a Gaussian (bell-curve) distribution per action value. The spread is a separate learned number per action, not dependent on the observation. Actions are sampled from that distribution and clipped to the allowed range.
 
-During **training**, actions are sampled, which is what produces exploration. During **evaluation** (the periodic `EvalCallback` that picks `best_model.zip`), the most likely action is used instead, so results are repeatable.
+During **training**, actions are sampled, which is what produces exploration. During **evaluation** (the periodic evaluation that picks the best model), the most likely action is used instead, so results are repeatable.
 
-Because of the team wrappers (see §6), a Game 2 network is a **centralised controller**: it sees every teammate's observation at once and outputs every teammate's action at once.
 
 ### Hyperparameters
 
-| Setting | Game 1 `default` | Game 2 `default` | Game 2 `quick` |
+| Setting | Game 1 `default` (PPO) | Game 2 `default` (MAPPO) | Game 2 `quick` (MAPPO) |
 |---|---|---|---|
-| Total steps | 3,000,000 | 5,000,000 | 1,500,000 |
-| Parallel environments | 8 | 8 | 8 |
-| `n_steps` (per environment per rollout) | 2048 | 2048 | 512 |
-| `batch_size` | 256 | 512 | 512 |
-| `n_epochs` | 10 | 10 | 6 |
+| Total steps | 3,000,000 | 5,000,000 game steps | 1,500,000 game steps |
+| Parallel environments / games | 8 | 8 | 8 |
+| `n_steps` (per environment or game per rollout) | 2048 | 400 | 400 |
+| `batch_size` / `num_minibatches` | 256 | 16 minibatches | 16 minibatches |
+| `n_epochs` | 10 | 5 | 5 |
+| `chunk_len` (LSTM training chunk) | | 16 | 16 |
+| `lstm_hidden` | | 64 | 64 |
 | `gamma` | 0.995 | 0.99 | 0.99 |
 | `gae_lambda` | 0.98 | 0.95 | 0.95 |
 | `clip_range` | 0.2 | 0.2 | 0.2 |
-| `ent_coef` | 0.01 | 0.02 | 0.01 |
-| `learning_rate` | 3e-4 | 3e-4 | 3e-4 |
+| `ent_coef` | 0.01 | 0.01 | 0.01 |
+| `learning_rate` | 3e-4 | 5e-4 | 5e-4 |
 
-These live in the `TrainingConfig` dataclasses. One exception: `alternating` mode in `train_multi.py` passes only the learning rate, `n_steps`, `batch_size` and layer sizes to PPO, so the rest fall back to Stable-Baselines3 defaults there (notably `ent_coef = 0`, no entropy bonus).
+These live in the `TrainingConfig` dataclasses (`src/config.py` for Game 1, `src/multi_config.py` for Game 2). In Game 2, one game step moves every agent of the team, so 400 steps x 8 games x 4 pursuers is 12,800 agent decisions per update.
 
 ### `train.py`: Game 1
 
@@ -506,13 +527,13 @@ python train.py --timesteps 500000
 | `evaders` | Trains the evader team against heuristic pursuers. |
 | `alternating` | Trains pursuers for a block of steps, then evaders, and repeats. |
 
-Useful flags: `--preset quick`, `--decision-mode rl|heuristic`, `--timesteps`, `--n-envs`, `--name`, and scenario overrides such as `--num-evaders` or `--arena-radius`. Overrides only apply when you pass them; otherwise the tuned config values are kept.
+Useful flags: `--preset quick`, `--decision-mode rl|heuristic`, `--timesteps` (game steps), `--n-envs` (parallel games), `--name`, `--seed`, `--team-reward-weight`, `--no-lstm`, the radio switches (`--sensing`, `--comms`), and scenario overrides such as `--num-evaders` or `--arena-radius`. Overrides only apply when you pass them; otherwise the tuned config values are kept.
 
 ```bash
 python train_multi.py --mode pursuers --preset quick --name mode_rl_v1
 ```
 
-It prints environment steps per second after each rollout so runs can be compared.
+After each update it prints game steps per second, the recent team reward, capture rate and share of games with a station lost. Every `eval_freq` game steps it plays `eval_episodes` fixed games and keeps the best model.
 
 ### `train_robust.py`: Game 2 with curriculum and randomisation
 
@@ -589,12 +610,11 @@ Each run gets a timestamped folder under both `models/` and `logs/`, for example
 
 | Path | Content |
 |---|---|
-| `best/best_model.zip` | The policy that scored highest in periodic evaluation. Usually the one to use. |
-| `checkpoints/` | Snapshots saved at intervals during training. |
-| `final/pursuer_model.zip` | The policy at the end of training. |
+| `best/pursuer_model.pt` | The policy that scored highest in periodic evaluation. |
+| `checkpoints/pursuer_model_<game steps>.pt` | Snapshots saved at intervals during training. |
+| `final/pursuer_model.pt` | The policy at the end of training. |
 | `config.json` | The exact settings used. |
-| `logs/<run>/tensorboard/` | Training curves; view with `tensorboard --logdir logs`. |
-| `logs/<run>/eval/` | Evaluation results over time. |
+| `logs/<run>/tensorboard_pursuers/` | Training and evaluation curves; view with `tensorboard --logdir logs`. |
 
 Both folders are outputs, not source. They are excluded from Git and from the Docker image.
 
@@ -637,11 +657,11 @@ python tools/action_histogram.py --run-prefix my_run
 
 # 6. Watch it, on the scenario it was trained on
 python live_simulation.py --preset quick \
-    --pursuer-model models/<run folder>/best/best_model.zip
+    --pursuer-model models/<run folder>/best/pursuer_model.pt
 
 # 7. Measure it over several episodes without drawing
 python simulate_multi.py --preset quick --episodes 10 --no-render \
-    --pursuer-model models/<run folder>/best/best_model.zip
+    --pursuer-model models/<run folder>/best/pursuer_model.pt
 ```
 
 ---
@@ -650,11 +670,10 @@ python simulate_multi.py --preset quick --episodes 10 --no-render \
 
 These are worth knowing before presenting the project or building on it.
 
-- **`train_robust.py` crashes at start.** It passes the raw two-team environment to PPO, which rejects it: `AssertionError: The algorithm only supports (Box, Discrete, MultiDiscrete, MultiBinary) as action spaces but Dict(...) was provided`. It needs to use the `PursuerTrainingEnv` / `EvaderTrainingEnv` wrappers as `train_multi.py` does. The `train-robust` Docker Compose service runs this script, so it fails the same way.
+- **`train_robust.py` crashes at start.** It passes the raw two-team environment to PPO, which rejects it: `AssertionError: The algorithm only supports (Box, Discrete, MultiDiscrete, MultiBinary) as action spaces but Dict(...) was provided`. It would need to be rebuilt on the MAPPO trainer (`src/mappo.py`) that `train_multi.py` uses. The `train-robust` Docker Compose service runs this script, so it fails the same way.
 - **"Self-play" does not yet pit the two learned policies against each other.** In `alternating` mode the pursuer policy always trains against heuristic evaders and the evader policy against heuristic pursuers. The two networks take turns training but never meet during training. They can be loaded together in the viewers.
 - **The decoy role is never assigned during a game.** `FlockController.assign_decoy()` exists and is tested, and the environment has decoy rewards and observation slots, but nothing calls it in play. The evader's third action is described as a decoy signal in some comments but actually works as the scatter signal.
 - **Several config fields are defined but have no effect**, for example `goal_attraction`, `leader_rotation`, `return_to_station_bonus`, `leave_station_unguarded` and `max_time_away_from_station`. No code reads them to change behaviour. They are kept because saved `config.json` files contain them.
-- **The environment seed argument in `train_multi.py` is ignored.** `make_pursuer_env` and `make_evader_env` accept a seed but do not apply it, so parallel environments are not individually seeded.
 - **Default-scenario captures are very hard for pursuers.** The quick preset's own notes record zero captures per episode at the default 600°/s evader turn rate, which is why that preset lowers it.
 - **Dependencies**: pandas is needed by one tool but is missing from `requirements.txt`; SciPy is listed but unused.
 - **CI does not run the test suite**, only import checks.

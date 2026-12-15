@@ -137,8 +137,8 @@ python simulate_clean.py --fullscreen
 **Simulation with trained models**
 ```bash
 python simulate_clean.py --fullscreen \
-  --pursuer-model models/<run>/final/pursuer_model.zip \
-  --evader-model models/<run>/final/evader_model.zip
+  --pursuer-model models/<run>/final/pursuer_model.pt \
+  --evader-model models/<run>/final/evader_model.pt
 ```
 
 **Live simulation**

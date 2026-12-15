@@ -17,7 +17,7 @@ Policies:
 Examples:
     python tools/reward_trace.py
     python tools/reward_trace.py --policies return threat --seeds 1000 1001 1002
-    python tools/reward_trace.py --checkpoint models/<run>/checkpoints/pursuer_model_900000_steps.zip
+    python tools/reward_trace.py --checkpoint models/<run>/checkpoints/pursuer_model_900000.pt
 """
 
 import argparse
@@ -39,7 +39,6 @@ warnings.filterwarnings("ignore")
 from src.multi_config import MultiAgentConfig, get_quick_pursuer_training_config
 from src.multi_environment import (
     MultiAgentPursuitEnv,
-    PursuerTrainingEnv,
     PURSUER_MODE_GUARD,
     PURSUER_MODE_RETURN,
     PURSUER_MODE_CHASE_FIRST,
@@ -84,14 +83,16 @@ def threat_chase(obs, env: MultiAgentPursuitEnv) -> np.ndarray:
 
 
 def checkpoint_policy(path: str, config: MultiAgentConfig) -> ActionFn:
-    from stable_baselines3 import PPO
+    from src.mappo import load_team_controller
 
-    wrapper = PursuerTrainingEnv(config=config)
-    model = PPO.load(path, env=wrapper, device="cpu")
+    model = load_team_controller(path)
+    last_env = [None]
 
     def act(obs, env):
-        a, _ = model.predict(obs["pursuers"].flatten(), deterministic=True)
-        return np.asarray(a).reshape(env.num_pursuers, 2)
+        if env is not last_env[0] or env.step_count == 0:  # new game: clear LSTM memory
+            model.reset()
+            last_env[0] = env
+        return model.act(obs["pursuers"])
 
     return act
 
@@ -161,7 +162,7 @@ def main() -> int:
     parser.add_argument("--policies", nargs="+", default=["return", "guard", "threat"],
                         choices=list(POLICIES), help="Scripted policies to trace")
     parser.add_argument("--seeds", nargs="+", type=int, default=[1000])
-    parser.add_argument("--checkpoint", default=None, help="Also trace this PPO checkpoint (deterministic)")
+    parser.add_argument("--checkpoint", default=None, help="Also trace this MAPPO checkpoint (.pt, deterministic)")
     parser.add_argument("--config", default=None, help="config.json/yaml (default: quick preset)")
     args = parser.parse_args()
 

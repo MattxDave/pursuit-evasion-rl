@@ -13,12 +13,12 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
 import pandas as pd
-from stable_baselines3 import PPO
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.mappo import load_team_controller
 from src.multi_config import get_default_multi_config, MultiAgentConfig
 from src.multi_environment import MultiAgentPursuitEnv
 from src.multi_agents import EvaderRole
@@ -59,8 +59,8 @@ def evaluate_models(config: MultiAgentConfig,
     """Evaluate trained models and collect statistics."""
     
     # Load models
-    pursuer_model = PPO.load(pursuer_model_path) if pursuer_model_path else None
-    evader_model = PPO.load(evader_model_path) if evader_model_path else None
+    pursuer_model = load_team_controller(pursuer_model_path)
+    evader_model = load_team_controller(evader_model_path)
     
     env = MultiAgentPursuitEnv(config)
     n_pursuers = config.station.num_stations * config.station.pursuers_per_station

@@ -13,8 +13,8 @@ cannot interfere with a training process that is still running.
 Examples:
     python tools/action_histogram.py                     # newest checkpoint of newest mode_rl_v1 run
     python tools/action_histogram.py --episodes 10
-    python tools/action_histogram.py --best              # best/best_model.zip instead of checkpoints/
-    python tools/action_histogram.py --checkpoint models/<run>/checkpoints/pursuer_model_300000_steps.zip
+    python tools/action_histogram.py --best              # best/pursuer_model.pt instead of checkpoints/
+    python tools/action_histogram.py --checkpoint models/<run>/checkpoints/pursuer_model_300000.pt
 """
 
 import argparse
@@ -35,14 +35,15 @@ if str(REPO_ROOT) not in sys.path:
 warnings.filterwarnings("ignore")
 
 from src.multi_config import MultiAgentConfig, get_quick_pursuer_training_config
+from src.mappo import TeamController, load_policy
 from src.multi_environment import (
-    PursuerTrainingEnv,
+    MultiAgentPursuitEnv,
     PURSUER_MODE_NAMES,
     PURSUER_NUM_MODES,
 )
 
 MIN_FILE_AGE_S = 5.0  # a checkpoint younger than this may still be being written
-STEP_RE = re.compile(r"pursuer_model_(\d+)_steps\.zip$")
+STEP_RE = re.compile(r"pursuer_model_(\d+)\.pt$")
 
 
 def find_run_dir(models_dir: Path, run_prefix: str, run: Optional[str]) -> Optional[Path]:
@@ -58,7 +59,7 @@ def checkpoint_candidates(run_dir: Path) -> List[Path]:
     """Checkpoints in the run, highest step count first, excluding files that may be mid-write."""
     files = []
     now = time.time()
-    for f in (run_dir / "checkpoints").glob("pursuer_model_*_steps.zip"):
+    for f in (run_dir / "checkpoints").glob("pursuer_model_*.pt"):
         m = STEP_RE.search(f.name)
         if not m:
             continue
@@ -71,20 +72,19 @@ def checkpoint_candidates(run_dir: Path) -> List[Path]:
     return [f for _, f in files]
 
 
-def load_model(paths: List[Path], env: PursuerTrainingEnv):
-    """Try each checkpoint in order until one loads; returns (model, path) or (None, None)."""
-    from stable_baselines3 import PPO
-
+def load_model(paths: List[Path], env: MultiAgentPursuitEnv):
+    """Try each checkpoint in order until one loads; returns (policy, path) or (None, None)."""
     for path in paths:
         try:
-            model = PPO.load(str(path), env=env, device="cpu")
-        except Exception as e:  # partial zip, version mismatch, ...
+            policy = load_policy(path)
+        except Exception as e:  # partial file, old SB3 .zip, ...
             print(f"  could not load {path.name}: {type(e).__name__}: {e}")
             continue
-        if model.action_space != env.action_space:
-            print(f"  {path.name}: action space {model.action_space} does not match env {env.action_space}")
+        if policy.action_space != env.pursuer_action_space:
+            print(f"  {path.name}: action space {policy.action_space} does not match env "
+                  f"{env.pursuer_action_space}")
             continue
-        return model, path
+        return policy, path
     return None, None
 
 
@@ -96,7 +96,7 @@ def build_config(config_path: Optional[str]) -> MultiAgentConfig:
     return cfg
 
 
-def run_episodes(model, env: PursuerTrainingEnv, episodes: int, deterministic: bool, seed: int):
+def run_episodes(policy, env: MultiAgentPursuitEnv, episodes: int, deterministic: bool, seed: int):
     """Play episodes; return per-pursuer mode counts, effective-state counts, and episode summaries."""
     n = env.num_pursuers
     chosen = [Counter() for _ in range(n)]       # raw policy choice per pursuer
@@ -105,20 +105,20 @@ def run_episodes(model, env: PursuerTrainingEnv, episodes: int, deterministic: b
 
     for ep in range(episodes):
         obs, _ = env.reset(seed=seed + ep)
+        ctrl = TeamController(policy, deterministic=deterministic)  # fresh LSTM memory
         steps = captures = redirects = 0
         done = False
         while not done:
-            action, _ = model.predict(obs, deterministic=deterministic)
-            action = np.asarray(action).reshape(n, 2)
+            action = ctrl.act(obs["pursuers"])
             for i in range(n):
                 chosen[i][int(action[i, 0])] += 1
-            obs, _, term, trunc, info = env.step(action.reshape(-1))
+            obs, _, term, trunc, info = env.step({"pursuers": action, "evaders": None})
             effective.update(info["pursuer_states"])
             captures += len(info["captured"])
             redirects += info.get("pursuer_redirects", 0)
             steps += 1
             done = term or trunc
-        multi = env.multi_env
+        multi = env
         if all(e.is_captured for e in multi.evaders):
             outcome = "PURSUER WIN (all captured)"
         elif term:
@@ -170,9 +170,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Histogram of pursuer modes chosen by a trained policy")
     parser.add_argument("--run-prefix", default="mode_rl_v1", help="Run name prefix under models/")
     parser.add_argument("--run", default=None, help="Explicit run directory (overrides --run-prefix)")
-    parser.add_argument("--checkpoint", default=None, help="Explicit checkpoint .zip (overrides discovery)")
-    parser.add_argument("--best", action="store_true", help="Use <run>/best/best_model.zip")
-    parser.add_argument("--config", default=None, help="config.json/yaml of the run (default: quick preset)")
+    parser.add_argument("--checkpoint", default=None, help="Explicit checkpoint .pt (overrides discovery)")
+    parser.add_argument("--best", action="store_true", help="Use <run>/best/pursuer_model.pt")
+    parser.add_argument("--config", default=None, help="config.json/yaml of the run (default: the run's config.json, else the quick preset)")
     parser.add_argument("--episodes", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1000)
     parser.add_argument("--sampling", choices=["deterministic", "stochastic", "both"], default="both")
@@ -192,7 +192,7 @@ def main() -> int:
             print(f"No run directory matching '{args.run_prefix}_pursuers_*' under {models_dir}")
             return 1
         if args.best:
-            paths = [run_dir / "best" / "best_model.zip"]
+            paths = [run_dir / "best" / "pursuer_model.pt"]
         else:
             paths = checkpoint_candidates(run_dir)
         if not paths:
@@ -200,14 +200,18 @@ def main() -> int:
             return 1
 
     print(f"Run:        {run_dir}")
-    config = build_config(args.config)
-    env = PursuerTrainingEnv(config=config)
+    config_path = args.config
+    if config_path is None and (run_dir / "config.json").exists():
+        config_path = str(run_dir / "config.json")  # the run's own scenario (radar, radio, evaders)
+    config = build_config(config_path)
+    print(f"Config:     {config_path or 'quick preset'}")
+    env = MultiAgentPursuitEnv(config=config, train_pursuers=True, train_evaders=False)
     model, path = load_model(paths, env)
     if model is None:
         print("No checkpoint could be loaded.")
         return 1
     print(f"Checkpoint: {path}")
-    print(f"Env:        {env.num_pursuers} pursuers, action space {env.action_space}, "
+    print(f"Env:        {env.num_pursuers} pursuers, action space {env.pursuer_action_space} each, "
           f"decision_mode={config.pursuer.decision_mode}, "
           f"claim_arbitration={config.pursuer.claim_arbitration}")
 

@@ -24,7 +24,7 @@ from src.multi_agents import (
     PursuerState, EvaderRole
 )
 from src.multi_environment import (
-    MultiAgentPursuitEnv, PursuerTrainingEnv,
+    MultiAgentPursuitEnv,
     PURSUER_MODE_GUARD, PURSUER_MODE_RETURN, PURSUER_MODE_CHASE_FIRST,
     PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS,
 )
@@ -652,18 +652,6 @@ def test_rl_decision_mode():
     )
     env_h.close()
     
-    # Test 9: training wrapper flattens spaces consistently
-    w = PursuerTrainingEnv(config=config)
-    o, _ = w.reset(seed=1)
-    o2, r, _, _, _ = w.step(w.action_space.sample())
-    v.assert_true(
-        o.shape == (n * 28,) and o2.shape == (n * 28,) and np.isfinite(r) and
-        w.action_space.shape == (n * 2,),
-        "PursuerTrainingEnv flattens obs and MultiDiscrete actions",
-        f"obs {o.shape}, act {w.action_space.shape}"
-    )
-    w.close()
-    
     return v
 
 
@@ -1003,6 +991,31 @@ def test_visuals_smoke():
             "Mode changes are logged as events",
             f"events {[e[1] for e in renderer.log.events]}"
         )
+
+        # Radio overlay under radar-only sensing: draws, logs radio lines, counts traffic
+        cfg = get_quick_pursuer_training_config()
+        cfg.comms.enabled = True
+        cfg.comms.sensing = "radar"
+        cenv = MultiAgentPursuitEnv(config=cfg)
+        cenv.reset(seed=3)
+        crend = TacticalRenderer(cenv, comms_overlay=True)
+        lines_seen = 0
+        for k in range(60):
+            _, _, term, trunc, info = cenv.step({'pursuers': np.tile([PURSUER_MODE_CHASE_FIRST, 2], (n, 1)),
+                                                 'evaders': None})
+            crend.observe(info)
+            crend.draw_arena(ax_main)
+            lines_seen = max(lines_seen, sum(1 for l in ax_main.lines if l.get_linestyle() == '--'))
+            crend.draw_legend(ax_legend)
+            fig.canvas.draw()
+            if term or trunc:
+                break
+        v.assert_true(lines_seen > 0 and cenv.bus.stats_for("pursuers/threats")["delivered"] > 0,
+                      "Radio overlay draws in-flight messages as dashed lines",
+                      f"dashed lines {lines_seen}")
+        v.assert_true(any("->" in e[1] for e in crend.log.events),
+                      "Radio reports that add information are logged",
+                      f"events {[e[1] for e in crend.log.events]}")
     except Exception as exc:  # any drawing error is a test failure, not a crash
         v.errors.append(f"✗ Renderer raised: {type(exc).__name__}: {exc}")
     finally:
@@ -1059,6 +1072,386 @@ def test_edge_cases():
     return v
 
 
+def test_comms_broker():
+    """SimPubSub: K. Mbale's demo scenarios on the game clock, plus delay, range, loss, copies."""
+    print("\n[Testing Comms Broker...]")
+    v = LogicValidator()
+    from src.comms import SimPubSub
+
+    # Demo 1 (client.py simple): fast reader every 0.05 s, slow reader every 0.4 s,
+    # events 1 and 2 with ttl 0.25, event 3 at t=0.3 with ttl 2.0.
+    bus = SimPubSub()
+    fast, slow = bus.subscribe("EventBus", "fast"), bus.subscribe("EventBus", "slow")
+    bus.publish("EventBus", "Event 1", now=0.0, ttl=0.25)
+    bus.publish("EventBus", "Event 2", now=0.0, ttl=0.25)
+    got_fast = [m.payload for m in fast.drain(0.05)]
+    bus.publish("EventBus", "Event 3", now=0.30, ttl=2.0)
+    got_fast += [m.payload for m in fast.drain(0.35)]
+    got_slow = [m.payload for m in slow.drain(0.40)]
+    v.assert_true(got_fast == ["Event 1", "Event 2", "Event 3"], "Fast reader gets events 1, 2 and 3", str(got_fast))
+    v.assert_true(got_slow == ["Event 3"], "Slow reader only gets event 3 (1 and 2 expired)", str(got_slow))
+    v.assert_true(bus.stats["expired"] == 2, "Two expiries counted", str(bus.stats))
+
+    # Retained: late subscribers get the newest retained message until it expires
+    bus = SimPubSub()
+    bus.publish("stations/0/status", {"progress": 0.1}, now=0.0, ttl=0.5, retain=True)
+    bus.publish("stations/0/status", {"progress": 0.3}, now=0.1, ttl=0.5, retain=True)
+    late = bus.subscribe("stations/0/status", "late", now=0.3)
+    msgs = late.drain(0.3)
+    v.assert_true(len(msgs) == 1 and msgs[0].payload["progress"] == 0.3,
+                  "Late subscriber gets the newest retained message")
+    too_late = bus.subscribe("stations/0/status", "too_late", now=0.7)
+    v.assert_true(too_late.drain(0.7) == [] and bus.retained("stations/0/status", 0.7) is None,
+                  "Retained message expires (0.1 + 0.5 s)")
+
+    # Delay + ttl on the game clock, with float steps of 0.1 (threat report timeline)
+    bus = SimPubSub()
+    rx = bus.subscribe("pursuers/threats", 1)
+    t = 0.0
+    for _ in range(10):
+        t += 0.1                      # 0.9999999999999999, not 1.0
+    bus.publish("pursuers/threats", {"evader_id": 2}, now=t, sender=0, delay=0.2, ttl=1.0)
+    t += 0.1
+    v.assert_true(rx.drain(t) == [] and len(rx) == 1, "Report unreadable at 1.1 s (still in flight)")
+    t += 0.1
+    v.assert_true(len(rx.drain(t)) == 1, "Report readable at 1.2 s on the accumulated float clock")
+    probe = SimPubSub(); rp = probe.subscribe("x", 1)
+    probe.publish("x", 1, now=1.0, delay=0.2, ttl=1.0)
+    v.assert_true(len(rp.drain(1.2000000000000002)) == 1, "Report readable at 1.2 s")
+    probe.publish("x", 2, now=1.0, delay=0.2, ttl=1.0)
+    v.assert_true(len(rp.drain(2.1)) == 1, "Report still readable at 2.1 s")
+    probe.publish("x", 3, now=1.0, delay=0.2, ttl=1.0)
+    v.assert_true(rp.drain(2.2) == [] and len(rp) == 0, "Report gone at 2.2 s")
+    msg = probe.subscribe("y", 1)
+    probe.publish("y", 4, now=1.0, delay=0.2, ttl=1.0)
+    m = msg.peek()[0]
+    v.assert_true(np.isclose(m.age_fraction(1.2), 0.0) and np.isclose(m.age_fraction(1.7), 0.5),
+                  "Age goes from 0 at delivery to 0.5 halfway to expiry")
+
+    # Sender does not hear itself; range is checked against the reader's position
+    bus = SimPubSub()
+    a, b, c = (bus.subscribe("t", i) for i in range(3))
+    n = bus.publish("t", "hi", now=0.0, sender=0, sender_pos=[0, 0], comm_range=10.0)
+    v.assert_true(n == 2 and len(a) == 0, "Sender's own inbox is skipped")
+    v.assert_true(len(b.drain(0.0, receiver_pos=np.array([5.0, 0.0]))) == 1, "Receiver in range gets it")
+    v.assert_true(c.drain(0.0, receiver_pos=np.array([15.0, 0.0])) == [] and bus.stats["out_of_range"] == 1,
+                  "Receiver out of range gets nothing")
+
+    # Loss is repeatable with a seeded rng
+    def lost_pattern(seed):
+        bus = SimPubSub()
+        ibs = [bus.subscribe("t", i) for i in range(5)]
+        rng = np.random.default_rng(seed)
+        for k in range(20):
+            bus.publish("t", k, now=0.0, drop_prob=0.3, rng=rng)
+        return [len(ib) for ib in ibs], bus.stats["lost"]
+    v.assert_true(lost_pattern(7) == lost_pattern(7), "Same seed loses the same messages")
+    lost = lost_pattern(7)[1]
+    v.assert_true(10 <= lost <= 50, "Loss rate is near 30%", f"lost {lost} of 100")
+    try:
+        SimPubSub().publish("t", 1, now=0.0, drop_prob=0.5)
+        v.assert_true(False, "Loss without an rng is refused")
+    except ValueError:
+        v.assert_true(True, "Loss without an rng is refused")
+
+    # Payloads are copied: a reader changing its copy changes nobody else's
+    bus = SimPubSub()
+    r1, r2 = bus.subscribe("t", 1), bus.subscribe("t", 2)
+    payload = {"pos": np.array([1.0, 2.0])}
+    bus.publish("t", payload, now=0.0)
+    payload["pos"][0] = 99.0
+    m1 = r1.drain(0.0)[0]
+    m1.payload["pos"][1] = -5.0
+    m2 = r2.drain(0.0)[0]
+    v.assert_true(np.allclose(m2.payload["pos"], [1.0, 2.0]), "Payloads are copied per receiver")
+
+    # Events and reset
+    ev = [e.kind for e in bus.pop_events()]
+    v.assert_true(ev == ["sent", "delivered", "delivered"] and bus.pop_events() == [],
+                  "Events are recorded once and popped", str(ev))
+    bus.reset()
+    v.assert_true(bus.subscribers("t") == [] and bus.stats["sent"] == 0, "Reset clears everything")
+    return v
+
+
+def _comms_env(enabled=True, sensing="radar", drop=0.0, decision="rl", n_stations=2):
+    cfg = get_default_multi_config()
+    cfg.comms.enabled = enabled
+    cfg.comms.sensing = sensing
+    cfg.comms.drop_prob = drop
+    cfg.pursuer.decision_mode = decision
+    cfg.station.num_stations = n_stations
+    return MultiAgentPursuitEnv(cfg, train_pursuers=(decision == "rl"), train_evaders=False)
+
+
+def test_comms_in_env():
+    """Radio wired into the game: delays, observation block, radar-only sensing."""
+    print("\n[Testing Comms In Environment...]")
+    v = LogicValidator()
+    from src.comms import KnownEvader
+    from src.multi_environment import TOPIC_EVADER_FLOCK, TOPIC_PURSUER_THREATS
+
+    # Default config: comms off, full sensing, 28 inputs, but messages already use the broker
+    env = _comms_env(enabled=False, sensing="full", decision="heuristic")
+    obs, _ = env.reset(seed=3)
+    v.assert_true(obs["pursuers"].shape[1] == 28, "Comms off keeps the 28-number pursuer observation")
+    v.assert_true(all(p.radio is not None for p in env.pursuers) and all(e.radio is not None for e in env.evaders),
+                  "Every agent gets a radio link at reset")
+    for _ in range(200):
+        obs, r, term, trunc, info = env.step({})
+        if term or trunc:
+            break
+    v.assert_true(info["comms_stats"]["sent"] > 0, "Threat and flock messages go through the broker",
+                  str(info["comms_stats"]))
+
+    # Comms on: 34 inputs; empty block when nothing is known
+    env = _comms_env(enabled=True, sensing="radar")
+    obs, _ = env.reset(seed=3)
+    v.assert_true(obs["pursuers"].shape == (4, 34) and env.observation_space["pursuers"].shape == (4, 34),
+                  "Comms on gives 34 inputs per pursuer")
+    p0 = env.pursuers[0]
+    p0.radar_contacts.clear()
+    o = env._get_pursuer_observation(p0)
+    v.assert_true(np.allclose(o[6:18], 0) and np.allclose(o[28:], 0),
+                  "Radar-only pursuer that sees nothing has empty evader slots and radio block")
+
+    # Radar-only: slots hold only evaders within radar range
+    env = _comms_env(enabled=False, sensing="radar")
+    env.reset(seed=3)
+    p = env.pursuers[0]
+    for e in env.evaders:
+        e.position = p.position + np.array([70.0, 0.0], dtype=np.float32)
+    env.evaders[1].position = p.position + np.array([10.0, 0.0], dtype=np.float32)
+    p.radar_contacts.clear()
+    p.scan_radar(env.evaders, env.current_time)
+    known = env._nearest_evaders(p)
+    v.assert_true([k.evader_id for k in known] == [1] and isinstance(known[0], KnownEvader),
+                  "Radar-only pursuer knows only the evader on its radar", str([k.evader_id for k in known]))
+
+    # A radio report becomes readable exactly 2 steps (0.2 s) later, then fills a slot flagged as radio
+    env = _comms_env(enabled=True, sensing="radar")
+    env.reset(seed=3)
+    sender, receiver = env.pursuers[0], env.pursuers[1]
+    receiver.position = sender.position + np.array([20.0, 0.0], dtype=np.float32)
+    from src.multi_agents import RadarContact
+    target = env.evaders[2]
+    contact = RadarContact(evader_id=2, position=target.position.copy(), velocity=target.velocity.copy(),
+                           distance=1.0, time_detected=env.current_time)
+    sender.broadcast_threat(contact, env.pursuers, now=env.current_time)
+    reads = []
+    for k in range(3):
+        env.current_time += env.arena_cfg.dt
+        receiver.read_radio(env.current_time)
+        reads.append(2 in receiver.radio_reports)
+    v.assert_true(reads == [False, True, True], "Report is read 0.2 s after it was sent", str(reads))
+    receiver.radar_contacts.pop(2, None)
+    slots = env._nearest_evaders(receiver)
+    rk = next((k for k in slots if k.evader_id == 2), None)
+    v.assert_true(rk is not None and rk.from_radio and 0.0 < rk.age < 0.2,
+                  "Radio report fills a slot, marked as radio, with a small age",
+                  "" if rk is None else f"age {rk.age:.2f}")
+    ages = []
+    for k in range(9):
+        env.current_time += env.arena_cfg.dt
+        receiver.read_radio(env.current_time)
+        rk = next((k for k in env._nearest_evaders(receiver) if k.evader_id == 2 and k.from_radio), None)
+        ages.append(None if rk is None else round(rk.age, 2))
+    v.assert_true(all(a is not None for a in ages[:7]) and ages[:7] == sorted(ages[:7]) and ages[-1] is None,
+                  "Report age rises towards 1, then the report is forgotten", str(ages))
+
+    # Same seed, same game, with 20% message loss and radar-only sensing
+    def fingerprint(seed):
+        env = _comms_env(enabled=True, sensing="radar", drop=0.2)
+        obs, _ = env.reset(seed=seed)
+        rng = np.random.default_rng(seed)
+        acc = 0.0
+        for _ in range(300):
+            obs, r, term, trunc, info = env.step({"pursuers": rng.integers(0, 5, size=(4, 2))})
+            acc += float(obs["pursuers"].sum()) + float(r["pursuers"].sum())
+            if term or trunc:
+                break
+        return acc, info["comms_stats"]
+    a, b = fingerprint(5), fingerprint(5)
+    v.assert_true(a == b and a[1]["lost"] > 0, "Same seed replays the same game and the same lost messages",
+                  str(a[1]))
+
+    # Viewer events only when asked for
+    env = _comms_env(enabled=True, sensing="radar")
+    env.reset(seed=1)
+    _, _, _, _, info = env.step({"pursuers": np.zeros((4, 2), dtype=np.int64)})
+    v.assert_true("comms" not in info, "No event list in training")
+    env.bus.record_events = True
+    kinds = set()
+    for _ in range(40):
+        _, _, term, trunc, info = env.step({"pursuers": np.zeros((4, 2), dtype=np.int64)})
+        kinds |= {e.kind for e in info["comms"]}
+        if term or trunc:
+            break
+    v.assert_true({"sent", "delivered"} <= kinds, "Viewer gets sent and delivered events", str(kinds))
+
+    # Heuristic pursuers run under radar-only sensing with and without radio
+    for enabled in (False, True):
+        env = _comms_env(enabled=enabled, sensing="radar", decision="heuristic")
+        env.reset(seed=2)
+        ok = True
+        try:
+            for _ in range(300):
+                _, _, term, trunc, _ = env.step({})
+                if term or trunc:
+                    break
+        except Exception as ex:  # noqa: BLE001
+            ok = False
+            print(ex)
+        v.assert_true(ok, f"Heuristic runs with radar-only sensing, comms {'on' if enabled else 'off'}")
+
+    # MAPPO's team view picks up the 34-number observation
+    from src.team_env import TeamEnv
+    cfg = get_default_multi_config()
+    cfg.comms.enabled = True
+    cfg.comms.sensing = "radar"
+    o = TeamEnv(cfg, team="pursuers").reset(seed=0)
+    v.assert_true(o["obs"].shape == (4, 34), "Each pursuer's actor sees 34 inputs with comms on",
+                  str(o["obs"].shape))
+    return v
+
+
+def test_mappo():
+    """MAPPO with memory: shared LSTM actor, centralized critic (src/team_env.py, src/mappo.py)."""
+    print("\n[Testing MAPPO...]")
+    v = LogicValidator()
+    import tempfile
+    import torch
+    from src.team_env import TeamEnv, make_games, blend_team_rewards, global_state_dim
+    from src.mappo import (
+        MAPPOTrainer, MappoSettings, TeamController, load_policy, evaluate,
+    )
+
+    # Reward blend: w=0 individual, w=1 team mean, 0.5 halfway
+    own = np.array([4.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    v.assert_true(np.allclose(blend_team_rewards(own, 0.0), own), "Blend w=0 keeps individual rewards")
+    v.assert_true(np.allclose(blend_team_rewards(own, 1.0), 1.0), "Blend w=1 gives every agent the team mean")
+    v.assert_true(np.allclose(blend_team_rewards(own, 0.5), [2.5, 0.5, 0.5, 0.5]), "Blend w=0.5 is halfway")
+    v.assert_true(np.isclose(blend_team_rewards(own, 0.5).sum(), own.sum()),
+                  "Blending keeps the team total unchanged")
+
+    # TeamEnv: actor obs are the raw per-pursuer obs, rewards match the raw environment (w=0)
+    cfg = get_quick_pursuer_training_config()
+    team_env = TeamEnv(config=cfg, team="pursuers", team_reward_weight=0.0)
+    raw_env = MultiAgentPursuitEnv(config=cfg, train_pursuers=True, train_evaders=False)
+    t_obs = team_env.reset(seed=7)
+    r_obs, _ = raw_env.reset(seed=7)
+    n = raw_env.num_pursuers
+    v.assert_true(t_obs["obs"].shape == (n, 28), "Pursuer actor obs is (agents, 28)", str(t_obs["obs"].shape))
+    v.assert_true(np.allclose(t_obs["obs"], r_obs["pursuers"]), "Actor obs rows are the raw per-pursuer obs")
+    gdim = global_state_dim(raw_env)
+    v.assert_true(t_obs["state"].shape == (n, 28 + gdim), "Critic state is own obs + global state",
+                  str(t_obs["state"].shape))
+    v.assert_true(np.allclose(t_obs["state"][:, :28], t_obs["obs"]), "Critic state starts with the agent's own obs")
+    # The critic knows where every evader is, even under radar-only sensing
+    rcfg = get_quick_pursuer_training_config()
+    rcfg.comms.sensing = "radar"
+    rcfg.pursuer.radar_range = 1.0
+    blind = TeamEnv(config=rcfg, team="pursuers")
+    b_obs = blind.reset(seed=3)
+    ev0 = 28 + 3 + 6 * n  # first evader block in the critic state
+    v.assert_true(np.all(b_obs["obs"][:, 6:18] == 0.0) and np.any(b_obs["state"][:, ev0:ev0 + 2] != 0.0),
+                  "With 1 m radar the actor sees no evaders but the critic does")
+    rng = np.random.default_rng(0)
+    match = True
+    for _ in range(30):
+        acts = rng.integers(0, [PURSUER_NUM_MODES, PURSUER_NUM_NUDGE_BINS], size=(n, 2))
+        _, t_rew, _, _, t_info = team_env.step(acts)
+        _, r_rew, _, _, _ = raw_env.step({'pursuers': acts, 'evaders': None})
+        match &= bool(np.allclose(t_rew, r_rew['pursuers'], atol=1e-5))
+        match &= bool(np.isclose(t_info['team_reward'], r_rew['pursuers'].sum(), atol=1e-4))
+    v.assert_true(match, "TeamEnv per-agent rewards match the raw environment step for step")
+
+    # Captured evaders: inactive, zero observation, zero reward afterwards
+    ev_env = TeamEnv(config=cfg, team="evaders")
+    ev_env.reset(seed=5)
+    ev_env.multi_env.evaders[0].is_captured = True
+    e_obs, e_rew, _, _, _ = ev_env.step(np.tile([1.0, 0.0, 0.0], (ev_env.n_agents, 1)))
+    v.assert_true(e_obs["obs"].shape == (ev_env.n_agents, 40), "Evader actor obs is (agents, 40)")
+    v.assert_true(np.all(e_obs["obs"][0] == 0.0) and e_rew[0] == 0.0 and not e_obs["active"][0],
+                  "A captured evader is inactive, sees zeros and earns nothing")
+    v.assert_true(np.any(e_obs["obs"][1] != 0.0) and e_obs["active"][1], "Free evaders stay active")
+
+    # Parallel games: seeding, and every game ends and restarts on its own
+    def first_obs(seed):
+        g = make_games(cfg, "pursuers", n_games=2, seed=seed, use_subprocess=False)
+        o = g.reset()["obs"]
+        g.close()
+        return o
+    o_a, o_b, o_c = first_obs(11), first_obs(11), first_obs(12)
+    v.assert_true(np.allclose(o_a, o_b), "Same seed gives identical starting games")
+    v.assert_true(not np.allclose(o_a, o_c), "A different seed gives different games")
+    v.assert_true(not np.allclose(o_a[0], o_a[1]), "Each game in a run gets its own seed")
+    short = get_quick_pursuer_training_config()
+    short.arena.max_steps = 6
+    g = make_games(short, "pursuers", n_games=2, seed=3, use_subprocess=False)
+    g.reset()
+    ended = None
+    for step in range(6):
+        _, rew, done, infos = g.step(rng.integers(0, 2, size=(2, n, 2)))
+        if done.any():
+            ended = (done, infos)
+            break
+    v.assert_true(ended is not None and ended[0].all() and all("episode" in i for i in ended[1]),
+                  "Games end at the time limit and report their episode")
+    g.close()
+
+    # A short training run: the update runs, the model saves, loads and plays
+    torch.manual_seed(0)
+    s = MappoSettings(n_steps=32, chunk_len=8, n_epochs=2, num_minibatches=2,
+                      policy_layers=(32,), value_layers=(32,), lstm_hidden=16)
+    g = make_games(cfg, "pursuers", n_games=2, seed=1, use_subprocess=False)
+    trainer = MAPPOTrainer("pursuers", g.spec, s, seed=1, log=lambda m: None)
+    before = [p.detach().clone() for p in trainer.policy.parameters()]
+    trainer.learn(g, 64)
+    g.close()
+    v.assert_true(trainer.game_steps == 64 and trainer.updates == 1, "MAPPO collects 2 games x 32 steps per update",
+                  f"steps {trainer.game_steps}, updates {trainer.updates}")
+    changed = any(not torch.equal(a, b) for a, b in zip(before, trainer.policy.parameters()))
+    v.assert_true(changed, "MAPPO update changes the actor and critic weights")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = trainer.policy.save(Path(tmp) / "pursuer_model")
+        policy = load_policy(path)
+    v.assert_true(path.suffix == ".pt" and policy.settings.lstm_hidden == 16, "Model saves and loads as .pt")
+    ctrl = TeamController(policy)
+    team_obs = r_obs["pursuers"]
+    a1 = ctrl.act(team_obs)
+    v.assert_true(a1.shape == (n, 2) and a1.dtype.kind == "i", "Controller gives one [mode, nudge] row per pursuer")
+    # Memory: the same observation can give a different hidden state after a history
+    h_first = ctrl._hc[0].clone()
+    ctrl.act(team_obs)
+    v.assert_true(not torch.allclose(h_first, ctrl._hc[0]), "Each pursuer's LSTM memory carries over between steps")
+    ctrl.reset()
+    ctrl.act(team_obs)
+    v.assert_true(torch.allclose(h_first, ctrl._hc[0]), "reset() clears the memory for a new game")
+    six = np.concatenate([team_obs, team_obs[:2]])
+    v.assert_true(ctrl.act(six).shape == (6, 2), "The same network runs a team of 6 pursuers")
+    try:
+        load_policy(Path("old_model.zip"))
+        old_rejected = False
+    except ValueError:
+        old_rejected = True
+    v.assert_true(old_rejected, "Old SB3 .zip models are refused with a clear message")
+    ecfg = get_quick_pursuer_training_config()
+    ecfg.arena.max_steps = 20
+    r = evaluate(policy, ecfg, "pursuers", [1])
+    v.assert_true(r["length"] == 20 and np.isfinite(r["team_reward"]), "evaluate() plays a full game")
+
+    # Memoryless variant still trains (for comparisons)
+    s2 = MappoSettings(n_steps=16, n_epochs=1, num_minibatches=1, policy_layers=(16,),
+                       value_layers=(16,), use_lstm=False)
+    g = make_games(cfg, "evaders", n_games=1, seed=2, use_subprocess=False)
+    t2 = MAPPOTrainer("evaders", g.spec, s2, seed=2, log=lambda m: None)
+    t2.learn(g, 16)
+    g.close()
+    v.assert_true(t2.updates == 1, "MAPPO trains evaders (Box actions) without memory")
+    return v
+
+
 def run_all_tests():
     """Run all validation tests."""
     print("="*70)
@@ -1080,6 +1473,9 @@ def run_all_tests():
     all_validators.append(test_reward_trace_fixes())
     all_validators.append(test_visuals_smoke())
     all_validators.append(test_edge_cases())
+    all_validators.append(test_mappo())
+    all_validators.append(test_comms_broker())
+    all_validators.append(test_comms_in_env())
     
     # Combine results
     combined = LogicValidator()
